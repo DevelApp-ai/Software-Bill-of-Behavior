@@ -73,6 +73,7 @@ export const COVERAGE_SECTIONS: string[] = [
   "rulePolicies.namespace-change",
   "rulePolicies.process-tracing",
   "rulePolicies.execution-from-memory",
+  "rulePolicies.sctp-socket",
   "rulePolicies.sensitive-file-access",
   "rulePolicies.service-account-token-access",
   "rulePolicies.kubernetes-api-access",
@@ -214,6 +215,24 @@ export function buildCoverageMatrix(ir: IR): CoverageMatrix {
       cells: {
         linux: lk,
         windows: cell(winStatus, winReasons),
+        k8s: lk,
+      },
+    });
+  }
+
+  // sctp-socket: the module-load already-loaded companion (detection-only,
+  // audit-observe; never seccomp-blocked). Windows: not-applicable (auditd
+  // syscall-arg filtering is a Linux node primitive; the Windows signature
+  // pack is deferred regardless).
+  {
+    const lk = suppressed("sctp-socket")
+      ? cell("not-applicable", ["SIG_EXEMPT_SUPPRESSED"])
+      : cell("covered", ["SIG_NODE_SCOPED"]);
+    rows.push({
+      section: "rulePolicies.sctp-socket",
+      cells: {
+        linux: lk,
+        windows: cell("not-applicable", []),
         k8s: lk,
       },
     });

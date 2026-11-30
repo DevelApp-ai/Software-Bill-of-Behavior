@@ -27,17 +27,29 @@
  * (6,4) carries the kubernetes-api-access policy instead
  * (signatureCoverageNotes documents the constraint).
  *
- * ID layout (TDS 6.1 M4 amendment): audit-keyed policies occupy the
- * rulePolicies section (code 6) variants 0-3 in the Linux/k8s band; overlays
- * and correlates reuse free base-section (code 0) variants:
+ * ID layout (TDS 6.1 M4 amendment + sctp-socket amendment): audit-keyed
+ * policies occupy the rulePolicies section (code 6); overlays and correlates
+ * reuse free base-section (code 0) variants:
  *   (6,0) module-load            sbob-module-load          level 12  T1547.006
  *   (6,1) namespace-change       sbob-namespace-change     level 10  T1611
  *   (6,2) process-tracing        sbob-process-tracing      level 10  T1055.008
  *   (6,3) execution-from-memory  sbob-memfd                level 10  T1620
  *   (6,4) kubernetes-api-access  manager-side JSON rule    level 12  T1552.001
+ *   (6,5) sctp-socket            sbob-sctp-socket          level 10  T1068
  *   (0,1) sensitive-file-access       opens-drift overlay  level 12  T1552.001
  *   (0,2) service-account-token-access opens-drift overlay  level 12  T1552.001
  *   (0,4) binary-not-in-container-image lifecycle correlate level  3  (triage)
+ *
+ * sctp-socket (detection-only): the module-load signature is silent once the
+ * sctp module is already loaded (no modprobe event exists to observe — the
+ * NGINX2Root already-loaded blind spot). The socket() syscall itself remains
+ * observable in BOTH module states, so this signature keys on
+ * socket(AF_INET[6], *, IPPROTO_SCTP) via auditctl arg filters. It is NOT
+ * part of the seccomp blocklist: socket is a universal syscall and cannot be
+ * blocked, only observed. Digit-5 reuse precedent: (0,9) sustained — the
+ * Windows signature pack is deferred (TDS 7.4), so no Windows-kind collision.
+ * Variant 5 is used on the linux AND k8s-node targets ((6,4) there is the
+ * manager-side kubernetes-api-access rule, a different digit).
  *
  * Overlays are only emitted when their parent drift rule exists (drift rules
  * are conditional on SBoB content); parents are detected by raw-id formula,
@@ -75,18 +87,28 @@ export interface SigPolicyDef {
   auditKey: string;
   /** auditctl -S syscall list (b64 spelling; b32 mirrors). */
   syscalls: string[];
+  /**
+   * Optional auditctl argument filters (raw -F clauses), emitted per arch
+   * per combination — e.g. [["a0=2", "a2=132"]] narrows socket() to
+   * AF_INET + IPPROTO_SCTP. Without filters the rule fires on every
+   * invocation of the syscall.
+   */
+  argFilters?: string[][];
+  /** allocator kind (variant digit) for the emitted rule. */
+  kind: "base" | "drift" | "escalation" | "info" | "sigextra";
   level: number;
   mitre: string;
   groupTag: string;
   description: (name: string) => string;
 }
 
-/** The four audit-keyed signature policies (emitted in the rulePolicies section). */
+/** The audit-keyed signature policies (emitted in the rulePolicies section). */
 export const AUDIT_KEYED_POLICIES: SigPolicyDef[] = [
   {
     name: "module-load",
     auditKey: "sbob-module-load",
     syscalls: ["init_module", "finit_module"],
+    kind: "base",
     level: 12,
     mitre: "T1547.006",
     groupTag: "sbob-sig-module-load",
@@ -97,6 +119,7 @@ export const AUDIT_KEYED_POLICIES: SigPolicyDef[] = [
     name: "namespace-change",
     auditKey: "sbob-namespace-change",
     syscalls: ["unshare", "setns"],
+    kind: "drift",
     level: 10,
     mitre: "T1611",
     groupTag: "sbob-sig-namespace-change",
@@ -107,6 +130,7 @@ export const AUDIT_KEYED_POLICIES: SigPolicyDef[] = [
     name: "process-tracing",
     auditKey: "sbob-process-tracing",
     syscalls: ["ptrace"],
+    kind: "escalation",
     level: 10,
     mitre: "T1055.008",
     groupTag: "sbob-sig-process-tracing",
@@ -117,11 +141,29 @@ export const AUDIT_KEYED_POLICIES: SigPolicyDef[] = [
     name: "execution-from-memory",
     auditKey: "sbob-memfd",
     syscalls: ["memfd_create"],
+    kind: "info",
     level: 10,
     mitre: "T1620",
     groupTag: "sbob-sig-execution-from-memory",
     description: (name) =>
       `SBoB signature: memfd_create (fileless execution) on ${name} scope (execution-from-memory policy, TDS 7.4) — comm $(audit.command), exe $(audit.exe)`,
+  },
+  {
+    // detection-only companion to module-load: socket(AF_INET[6], *, IPPROTO_SCTP)
+    // is observable whether or not the sctp module is already loaded — it
+    // closes the module-load signature's already-loaded blind spot (the
+    // NGINX2Root SCTP-LPE prep shape). socket is universal, so this is
+    // audit-observe-only and never joins the seccomp blocklist.
+    name: "sctp-socket",
+    auditKey: "sbob-sctp-socket",
+    syscalls: ["socket"],
+    argFilters: [["a0=2", "a2=132"], ["a0=10", "a2=132"]],
+    kind: "sigextra",
+    level: 10,
+    mitre: "T1068",
+    groupTag: "sbob-sig-sctp-socket",
+    description: (name) =>
+      `SBoB signature: SCTP socket created on ${name} scope (sctp-socket policy, TDS 7.4) — comm $(audit.command), exe $(audit.exe)`,
   },
 ];
 
@@ -176,8 +218,12 @@ export function signatureAuditLines(ir: IR): string[] {
       continue;
     }
     lines.push(`# ${p.name} (${p.syscalls.join(",")})`);
-    lines.push(`-a always,exit -F arch=b64 -S ${p.syscalls.join(",")} -k ${p.auditKey}`);
-    lines.push(`-a always,exit -F arch=b32 -S ${p.syscalls.join(",")} -k ${p.auditKey}`);
+    const combos = p.argFilters !== undefined && p.argFilters.length > 0 ? p.argFilters : [undefined];
+    for (const combo of combos) {
+      const extra = combo !== undefined ? ` ${combo.map((f) => `-F ${f}`).join(" ")}` : "";
+      lines.push(`-a always,exit -F arch=b64 -S ${p.syscalls.join(",")}${extra} -k ${p.auditKey}`);
+      lines.push(`-a always,exit -F arch=b32 -S ${p.syscalls.join(",")}${extra} -k ${p.auditKey}`);
+    }
   }
   return lines;
 }
@@ -234,12 +280,11 @@ export function signatureRulesShared(ir: IR, alloc: IdAllocator, emitted: XmlRul
   const has = (id: number) => emitted.some((r) => r.id === id);
   const groups = (tag: string) => [["sbob", name, tag]];
 
-  // (6,0)-(6,3): audit-keyed signature policies ----------------------------
-  const kinds = ["base", "drift", "escalation", "info"] as const; // variant digits 0-3
+  // (6,0)-(6,3) + (6,5): audit-keyed signature policies ---------------------
   for (let i = 0; i < AUDIT_KEYED_POLICIES.length; i++) {
     const p = AUDIT_KEYED_POLICIES[i]!;
     if (policySuppressed(ir, p.name)) continue;
-    const id = alloc.linux("rulePolicies", kinds[i]);
+    const id = alloc.linux("rulePolicies", p.kind);
     const rule: XmlRule = {
       id,
       level: p.level,
@@ -400,6 +445,7 @@ export function signatureCoverageNotes(ir: IR): string[] {
   }
   notes.push(
     "signatures: audit keys are node-scoped (Mode B, attribution-weak) — declare processAllowed for container runtimes and node daemons (kubelet, containerd) to suppress expected noise",
+    "signatures: sctp-socket (6,5) is the module-load signature's already-loaded companion — socket(AF_INET[6], *, IPPROTO_SCTP) fires in BOTH sctp module states, where module-load is silent once the module is already loaded; detection-only, never seccomp-blocked (socket is universal)",
     "signatures: the kubernetes-api-access node-side connect overlay (0,3) is not emitted on wazuh 4.14 — srcip is a static field and analysisd rejects PCRE2 conditions on static fields (CDB <list> on static fields IS allowed; that is how the egress drift rule works). The policy is carried by the manager-side k8s audit-log rule (6,4)",
     "signatures: sensitive-file overlay repetition escalates via the (0,9) sustained-signature child; the SA-token overlay (0,2) has no dedicated sustained child on the band — triage uses firedtimes (issue #42)",
   );

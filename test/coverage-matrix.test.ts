@@ -39,11 +39,11 @@ function manifestFor(ir: IR, target: "linux" | "windows" | "k8s"): any {
 
 // ---------------------------------------------------------------------------
 
-test("matrix has 18 canonical rows (10 sections + 8 rulePolicies) x 3 targets", () => {
+test("matrix has 19 canonical rows (10 sections + 9 rulePolicies) x 3 targets", () => {
   const matrix = buildCoverageMatrix(redisIR());
   assert.equal(matrix.workload, "redis");
   assert.deepEqual(matrix.rows.map((r) => r.section), COVERAGE_SECTIONS);
-  assert.equal(matrix.rows.length, 18);
+  assert.equal(matrix.rows.length, 19);
   for (const row of matrix.rows) {
     for (const t of ["linux", "windows", "k8s"] as const) {
       assert.ok(row.cells[t], `${row.section}/${t} present`);
@@ -122,7 +122,7 @@ test("all three target manifests embed the coverage matrix and pass the build ga
   for (const target of ["linux", "windows", "k8s"] as const) {
     const manifest = manifestFor(ir, target);
     assert.ok(manifest.coverage, `${target} manifest has coverage`);
-    assert.equal(manifest.coverage.rows.length, 18);
+    assert.equal(manifest.coverage.rows.length, 19);
     assert.deepEqual(assertCoverageComplete(manifest.coverage), []);
     assert.ok(
       manifest.coverageNotes.some((n: string) => n.includes("signatures: audit keys are node-scoped")),

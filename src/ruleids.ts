@@ -23,6 +23,9 @@
  *   (level 12) wins the event; overlay repetition needs its own sustained
  *   child. (0,9) cannot collide with the Windows band because the Windows
  *   target does not emit a (0,9)-class rule (signature pack deferred).
+ *   digit 5 in the Linux band = 'sigextra' (same digit-reuse precedent as 9,
+ *   Windows signature pack deferred): the additional agent-side audit-keyed
+ *   signature rule (6,5) = sctp-socket. Windows emits no (6,5)-class rule.
  */
 import { SbobError } from "./errors.ts";
 import { parseYaml, type YamlValue } from "./yaml.ts";
@@ -41,7 +44,7 @@ export const SECTION_CODES = {
   enforcement: 11,
 } as const;
 
-export const LINUX_VARIANTS = { base: 0, drift: 1, escalation: 2, info: 3, exemption: 4, sustained: 9 } as const;
+export const LINUX_VARIANTS = { base: 0, drift: 1, escalation: 2, info: 3, exemption: 4, sigextra: 5, sustained: 9 } as const;
 export const WINDOWS_VARIANTS = { base: 5, drift: 6, escalation: 7, info: 8, exemption: 9 } as const;
 
 export interface SlotRegistry {

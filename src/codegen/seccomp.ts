@@ -4,7 +4,10 @@
  *
  * Profiles are container-global, so the blocklist is the M4 signature
  * syscall surface (module-load / namespace-change / process-tracing /
- * execution-from-memory, TDS 7.4), not the per-section allowlists:
+ * execution-from-memory, TDS 7.4), not the per-section allowlists. The
+ * sctp-socket signature (TDS 7.4 amendment) is deliberately NOT here: socket
+ * is a universal syscall and can only be observed (audit arg filters), never
+ * blocked — the sctp-socket rule is detection-only.
  *
  *   enforcement/sbob/<name>/seccomp/<name>.json   OCI seccomp profile
  *     (pod securityContext.seccompProfile type Localhost, TDS 14.2)

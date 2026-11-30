@@ -27,3 +27,8 @@
 # execution-from-memory (memfd_create)
 -a always,exit -F arch=b64 -S memfd_create -k sbob-memfd
 -a always,exit -F arch=b32 -S memfd_create -k sbob-memfd
+# sctp-socket (socket)
+-a always,exit -F arch=b64 -S socket -F a0=2 -F a2=132 -k sbob-sctp-socket
+-a always,exit -F arch=b32 -S socket -F a0=2 -F a2=132 -k sbob-sctp-socket
+-a always,exit -F arch=b64 -S socket -F a0=10 -F a2=132 -k sbob-sctp-socket
+-a always,exit -F arch=b32 -S socket -F a0=10 -F a2=132 -k sbob-sctp-socket
