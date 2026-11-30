@@ -59,7 +59,7 @@ function ruleBlock(xml: string, ruleId: number): string {
 
 // ---------------------------------------------------------------------------
 
-test("default signature pack: four audit-keyed rules emitted with M4 id layout", () => {
+test("default signature pack: audit-keyed rules emitted with the id layout (sctp-socket companion at (6,5))", () => {
   const ir = redisIR(); // redis.yaml has no rulePolicies -> defaults
   const alloc = makeAllocator("redis", 0);
   const base = generateLinuxBundle(ir, alloc).length; // forces full allocation order
@@ -67,14 +67,17 @@ test("default signature pack: four audit-keyed rules emitted with M4 id layout",
   const alloc2 = makeAllocator("redis", 0);
   const rules = signatureRulesShared(ir, alloc2, []);
   const ids = rules.map((r) => r.id);
-  // (6,0)-(6,3) audit-keyed policies, slot 0
-  assert.deepEqual(ids, [100060, 100061, 100062, 100063]);
+  // (6,0)-(6,3) audit-keyed policies + (6,5) sctp-socket companion, slot 0
+  assert.deepEqual(ids, [100060, 100061, 100062, 100063, 100065]);
   assert.equal(rules[0].level, 12); // module-load
   assert.equal(rules[1].level, 10); // namespace-change
   assert.equal(rules[2].level, 10); // process-tracing
   assert.equal(rules[3].level, 10); // execution-from-memory
+  assert.equal(rules[4].level, 10); // sctp-socket
   assert.match(ruleBlock(linuxRules(ir).xml, 100060), /sbob-module-load/);
   assert.match(ruleBlock(linuxRules(ir).xml, 100060), /T1547\.006/);
+  assert.match(ruleBlock(linuxRules(ir).xml, 100065), /sbob-sctp-socket/);
+  assert.match(ruleBlock(linuxRules(ir).xml, 100065), /T1068/);
 });
 
 test("overlays emitted only when the parent drift rule exists (redis: opens+egress present)", () => {
@@ -136,7 +139,7 @@ test("absent rulePolicies emits defaults and the section-absent coverage note", 
     manifest.coverageNotes.some((n: string) => n.includes("rulePolicies: section-absent")),
     "ir pushes the section-absent note",
   );
-  assert.equal(AUDIT_KEYED_POLICIES.length, 4);
+  assert.equal(AUDIT_KEYED_POLICIES.length, 5);
 });
 
 test("k8s bundle carries the manager-side (6,4) JSON rule and the (0,4) correlate", () => {
@@ -168,6 +171,26 @@ test("audit fragment carries node-scoped signature keys for all four policies", 
     assert.ok(joined.includes(`-k ${p.auditKey}`), `${p.auditKey} b64 line`);
     assert.ok(joined.includes("-F arch=b32"), "b32 mirror emitted");
   }
+});
+
+test("sctp-socket audit lines carry the AF_INET/AF_INET6 + IPPROTO_SCTP arg filters (both arches)", () => {
+  const lines = signatureAuditLines(redisIR());
+  const joined = lines.join("\n");
+  // AF_INET (a0=2) and AF_INET6 (a0=10), protocol 132 = IPPROTO_SCTP
+  assert.ok(joined.includes("-S socket -F a0=2 -F a2=132 -k sbob-sctp-socket"), "AF_INET b64 line");
+  assert.ok(joined.includes("-S socket -F a0=10 -F a2=132 -k sbob-sctp-socket"), "AF_INET6 b64 line");
+  assert.ok(joined.includes("-F arch=b32 -S socket -F a0=2 -F a2=132 -k sbob-sctp-socket"), "AF_INET b32 line");
+  // no unfiltered socket line: socket is universal, the key only rides SCTP opens
+  assert.ok(!joined.includes("-S socket -k sbob-sctp-socket"), "no unfiltered socket line");
+  // suppression removes the sctp lines entirely
+  const suppressedLines = signatureAuditLines(irWithPolicies({ "sctp-socket": { containerAllowed: true } }));
+  assert.ok(!suppressedLines.join("\n").includes("sbob-sctp-socket"), "containerAllowed suppresses the audit lines");
+});
+
+test("sctp-socket is detection-only: never on the seccomp blocklist", async () => {
+  const { seccompBlocklist } = await import("../src/codegen/seccomp.ts");
+  const block = seccompBlocklist(redisIR());
+  assert.ok(!block.some((s) => s.syscall === "socket"), "socket must never be seccomp-blocked");
 });
 
 test("signatureRulesK8s allocates (6,4)+(0,4) only; shared allocates section 6 + overlays", () => {

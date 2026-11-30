@@ -25,6 +25,7 @@ Rule ids (k8s-node bundle, redis = slot 0):
 | 100062 | process-tracing signature (`sbob-process-tracing` key) |
 | 100063 | execution-from-memory signature (`sbob-memfd` key) |
 | 100064 | k8s API secrets/configmaps read via manager audit-log rule (JSON) |
+| 100065 | SCTP socket created (`sbob-sctp-socket` key, socket AF_INET[6]+IPPROTO_SCTP arg filters; detection-only, never seccomp-blocked) |
 | 100071 | pod uid not in the node podmap (attribution-stale) |
 | 100073 | node-scoped Mode B audit key (attribution-weak) |
 | 100074 | container lifecycle event for the workload image (docker-listener) |
@@ -136,7 +137,7 @@ attribution (sbob.pod_uid via the cgroup decoders + podmap).
   caught, the DNS *name* is not; Windows agents: EID 22 rule 100007).
 - Capability/syscall-level signal (M4 rulePolicies): rows 51 (init_module),
   60 (ptrace), 59 (unshare/setns), 7 (memfd_create) and 50 (k8s API connect
-  + manager JSON rule) now carry syscall-level signature rules (100060-100064,
+  + manager JSON rule) now carry syscall-level signature rules (100060-100065,
   100003). Remaining at process-level fallback only: **2 / 62** — rows 52
   (bpf) and 54 (mount); row 32 (`MODULE LOAD`, in-process dlopen) remains
   BLIND-L7 — dlopen is a library call, not init_module, so no auditd key
