@@ -294,22 +294,46 @@ jobs:
           XML
           docker cp sbob_reassembly_saddr.xml "$WAZUH_CONTAINER:/var/ossec/etc/decoders/sbob_reassembly_saddr.xml"
           docker exec "$WAZUH_CONTAINER" sh -c 'chown wazuh:wazuh /var/ossec/etc/decoders/sbob_reassembly_saddr.xml'
+          # config test first (the lab-validate gate recipe: wazuh-analysisd -t
+          # is silent when the ruleset loads clean) — any output is dumped into
+          # the verdict comment as diagnostics; the probes below stay the gate
+          cfgtest=$(docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-analysisd -t 2>&1 || true)
+          if [ -n "$cfgtest" ]; then
+            {
+              echo ""
+              echo "--- bundle saddr child decoder: wazuh-analysisd -t config-test diagnostics ---"
+              echo "$cfgtest" | head -c 2500
+            } | tee -a probe-results.txt
+          fi
           docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control restart || echo "restart rc=$? (probe below is the gate)"
-          code=000
+          # wait for ANALYSISD, not just the API: a single status grep races the
+          # boot and produced false decoder-rejected failures on 2026-12-04
+          analysisd_up=no
           for i in $(seq 1 60); do
-            code=$(curl -sk -o /dev/null -w '%{http_code}' "$WAZUH_API" || true)
-            if [ "$code" != "000" ] && [ -n "$code" ]; then break; fi
+            if docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control status 2>/dev/null | grep -q "analysisd.*running"; then
+              analysisd_up=yes; break
+            fi
             sleep 5
           done
-          [ "$code" = "000" ] && { echo "FAIL: API did not return after decoder install"; exit 1; }
-          docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control status 2>/dev/null | grep -q "analysisd.*running" \
-            || { echo "FAIL: analysisd not running after decoder install — decoder rejected"; docker exec "$WAZUH_CONTAINER" sh -c 'tail -30 /var/ossec/logs/ossec.log'; exit 1; }
-
-          TOKEN=$(curl -sk -u "$WAZUH_API_USER:$WAZUH_API_PASS" -X POST "$WAZUH_API/security/user/authenticate?raw=true")
-          if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ] || echo "$TOKEN" | grep -q '^{'; then
-            echo "FAIL: API login failed: $TOKEN"; exit 1
+          if [ "$analysisd_up" != yes ]; then
+            {
+              echo ""
+              echo "--- bundle saddr child decoder: analysisd did not come up after restart (ossec.log tail) ---"
+              docker exec "$WAZUH_CONTAINER" sh -c 'grep -iE "error|warn|decoder|saddr|invalid" /var/ossec/logs/ossec.log | tail -c 2500' || true
+            } | tee -a probe-results.txt
+            echo "VERDICT: EGRESS-DECODER-REJECTED — analysisd did not come up with the child decoder installed (diagnostics above); the egress chain needs a different production design (issue #50)." | tee -a verdict.txt
+            exit 1
           fi
-          replay() {
+          # fresh JWT with retries (the auth service can lag the API right after a restart)
+          TOKEN=""
+          for i in 1 2 3 4 5; do
+            TOKEN=$(curl -sk -u "$WAZUH_API_USER:$WAZUH_API_PASS" -X POST "$WAZUH_API/security/user/authenticate?raw=true")
+            if [ -n "$TOKEN" ] && [ "$TOKEN" != "null" ] && ! echo "$TOKEN" | grep -q '^{'; then break; fi
+            sleep 5
+          done
+          if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ] || echo "$TOKEN" | grep -q '^{'; then
+            echo "FAIL: API login failed after decoder install: $TOKEN"; exit 1
+          fi          replay() {
             jq -n --rawfile e "$1" '{event: $e, log_format: "log", location: "/var/log/audit/audit.log"}' > body.json
             curl -sk -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
               -X PUT "$WAZUH_API/logtest" -d @body.json
