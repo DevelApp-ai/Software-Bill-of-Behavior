@@ -80,7 +80,7 @@ jobs:
             <rule id="999980" level="5">
               <if_group>audit</if_group>
               <field name="audit.key">^sbob-reassembly-probe$</field>
-              <field name="audit.directory.name">^\"/etc/passwd\"$</field>
+              <field name="audit.directory.name">/etc/passwd</field>
               <description>REASSEMBLY LAB probe (directory): audit.key AND audit.directory.name coexist in ONE decoded event</description>
             </rule>
           </group>
