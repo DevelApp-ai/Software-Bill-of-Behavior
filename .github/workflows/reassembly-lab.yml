@@ -310,7 +310,13 @@ jobs:
           # boot and produced false decoder-rejected failures on 2026-12-04
           analysisd_up=no
           for i in $(seq 1 60); do
-            if docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control status 2>/dev/null | grep -q "analysisd.*running"; then
+            # process presence first (wazuh-control status can lie after a double
+            # restart); plain grep, not -q, so pipefail cannot turn a SIGPIPE
+            # from an early-exiting grep into a false negative
+            if docker exec "$WAZUH_CONTAINER" ps aux 2>/dev/null | grep -v grep | grep wazuh-analysisd >/dev/null 2>&1; then
+              analysisd_up=yes; break
+            fi
+            if docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control status 2>/dev/null | grep "analysisd.*running" >/dev/null 2>&1; then
               analysisd_up=yes; break
             fi
             sleep 5
@@ -318,10 +324,32 @@ jobs:
           if [ "$analysisd_up" != yes ]; then
             {
               echo ""
-              echo "--- bundle saddr child decoder: analysisd did not come up after restart (ossec.log tail) ---"
-              docker exec "$WAZUH_CONTAINER" sh -c 'grep -iE "error|warn|decoder|saddr|invalid" /var/ossec/logs/ossec.log | tail -c 2500' || true
+              echo "--- bundle saddr child decoder: analysisd did not come up after restart — full diagnostics ---"
+              echo "[wazuh-control status]"
+              docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control status 2>&1 || true
+              echo "[process table (wazuh)]"
+              docker exec "$WAZUH_CONTAINER" ps aux 2>&1 | grep -i wazuh || true
+              echo "[ossec.log UNFILTERED tail]"
+              docker exec "$WAZUH_CONTAINER" sh -c 'tail -c 4000 /var/ossec/logs/ossec.log' || true
+              echo "[docker container log tail]"
+              docker logs --tail 40 "$WAZUH_CONTAINER" 2>&1 || true
+              echo "[recovery experiment: remove the child decoder, restart, wait again]"
+              docker exec "$WAZUH_CONTAINER" sh -c 'rm -f /var/ossec/etc/decoders/sbob_reassembly_saddr.xml' || true
+              docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control restart >/dev/null 2>&1 || true
+              recovery=no
+              for i in $(seq 1 40); do
+                if docker exec "$WAZUH_CONTAINER" ps aux 2>/dev/null | grep -v grep | grep wazuh-analysisd >/dev/null 2>&1; then recovery=yes; break; fi
+                if docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control status 2>/dev/null | grep "analysisd.*running" >/dev/null 2>&1; then recovery=yes; break; fi
+                sleep 5
+              done
+              echo "recovery: analysisd came up after removing the child decoder: $recovery"
+              if [ "$recovery" = yes ]; then
+                echo "=> the child decoder file is what breaks analysisd at runtime (wazuh-analysisd -t stays silent about it); see the ossec.log tail above for the loader message"
+              else
+                echo "=> analysisd is down even without the child decoder — lab/manager infrastructure, not the decoder"
+              fi
             } | tee -a probe-results.txt
-            echo "VERDICT: EGRESS-DECODER-REJECTED — analysisd did not come up with the child decoder installed (diagnostics above); the egress chain needs a different production design (issue #50)." | tee -a verdict.txt
+            echo "VERDICT: EGRESS-DECODER-REJECTED — analysisd did not come up with the child decoder installed (full diagnostics + recovery experiment above); the egress chain needs a different production design (issue #50)." | tee -a verdict.txt
             exit 1
           fi
           # fresh JWT with retries (the auth service can lag the API right after a restart)
