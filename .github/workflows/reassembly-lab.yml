@@ -71,11 +71,17 @@ jobs:
               <field name="audit.key">^sbob-reassembly-probe$</field>
               <description>REASSEMBLY LAB control: audit.key matched (key-only, any mode)</description>
             </rule>
-            <rule id="999981" level="5">
+                        <rule id="999981" level="5">
               <if_group>audit</if_group>
               <field name="audit.key">^sbob-reassembly-probe$</field>
-              <field name="audit.directory.name">^"/etc/passwd"$</field>
-              <description>REASSEMBLY LAB probe: audit.key AND audit.directory.name coexist in ONE decoded event</description>
+              <field name="audit.file.name">^/etc/passwd$</field>
+              <description>REASSEMBLY LAB probe (file): audit.key AND audit.file.name coexist in ONE decoded event</description>
+            </rule>
+            <rule id="999980" level="5">
+              <if_group>audit</if_group>
+              <field name="audit.key">^sbob-reassembly-probe$</field>
+              <field name="audit.directory.name">^\"/etc/passwd\"$</field>
+              <description>REASSEMBLY LAB probe (directory): audit.key AND audit.directory.name coexist in ONE decoded event</description>
             </rule>
           </group>
           XML
@@ -119,7 +125,7 @@ jobs:
               -X PUT "$WAZUH_API/logtest" -d @body.json
           }
           fired() { # $1 = response JSON, $2 = rule id -> exit 0 if the rule fired
-            echo "$1" | jq -e --arg id "$2" '(.data.rule.id // .alert.rule.id // empty | tostring) == $id' >/dev/null
+            echo "$1" | jq -e --arg id "$2" '(.data.output.rule.id // .data.rule.id // .alert.rule.id // empty | tostring) == $id' >/dev/null
           }
           J=$(replay joined-event.txt)     || { echo "FAIL: joined replay transport error"; echo "$J"; exit 1; }
           S=$(replay syscall-line.txt)     || { echo "FAIL: syscall replay transport error"; echo "$S"; exit 1; }
@@ -134,13 +140,13 @@ jobs:
           docker exec "$WAZUH_CONTAINER" sh -c 'grep -iE "logtest|audit" /var/ossec/logs/ossec.log | tail -30' || true
 
           ctrl_sys=$(fired "$S" 999982 && echo yes || echo no)
-          ctrl_join=$(fired "$J" 999982 && echo yes || echo no)
-          probe_join=$(fired "$J" 999981 && echo yes || echo no)
+          ctrl_join=$( { fired "$J" 999982 || fired "$J" 999981 || fired "$J" 999980; } && echo yes || echo no)
+          probe_join=$( { fired "$J" 999981 || fired "$J" 999980; } && echo yes || echo no)
           probe_path=$(fired "$P" 999981 && echo yes || echo no)
           {
             echo "control 999982 (key-only) on bare SYSCALL line: $ctrl_sys"
             echo "control 999982 (key-only) on joined event:      $ctrl_join"
-            echo "probe   999981 (key+path) on joined event:      $probe_join"
+            echo "probe   999981/999980 (key+path) on joined event: $probe_join"
             echo "probe   999981 (key+path) on bare PATH line:     $probe_path"
           } | tee probe-results.txt
 
