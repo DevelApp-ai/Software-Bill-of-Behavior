@@ -321,7 +321,7 @@ jobs:
             fi
             sleep 5
           done
-          if [ "$analysisd_up" != yes ]; then
+          egress_decoder_rejected() {
             {
               echo ""
               echo "--- bundle saddr child decoder: analysisd did not come up after restart — full diagnostics ---"
@@ -349,19 +349,33 @@ jobs:
                 echo "=> analysisd is down even without the child decoder — lab/manager infrastructure, not the decoder"
               fi
             } | tee -a probe-results.txt
-            echo "VERDICT: EGRESS-DECODER-REJECTED — analysisd did not come up with the child decoder installed (full diagnostics + recovery experiment above); the egress chain needs a different production design (issue #50)." | tee -a verdict.txt
+            echo "VERDICT: EGRESS-DECODER-REJECTED — analysisd did not come up (or died) with the child decoder installed (full diagnostics + recovery experiment above); the egress chain needs a different production design (issue #50)." | tee -a verdict.txt
             exit 1
+          }
+          if [ "$analysisd_up" != yes ]; then
+            egress_decoder_rejected
           fi
-          # fresh JWT with retries (the auth service can lag the API right after a restart)
+          # fresh JWT with retries — bash -e kills an unprotected
+          # TOKEN=$(curl ...) on the first refused connection while the API
+          # is still restarting, so tolerate curl failures and retry
           TOKEN=""
-          for i in 1 2 3 4 5; do
-            TOKEN=$(curl -sk -u "$WAZUH_API_USER:$WAZUH_API_PASS" -X POST "$WAZUH_API/security/user/authenticate?raw=true")
+          for i in $(seq 1 30); do
+            TOKEN=$(curl -sk -u "$WAZUH_API_USER:$WAZUH_API_PASS" -X POST "$WAZUH_API/security/user/authenticate?raw=true" || true)
             if [ -n "$TOKEN" ] && [ "$TOKEN" != "null" ] && ! echo "$TOKEN" | grep -q '^{'; then break; fi
             sleep 5
           done
           if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ] || echo "$TOKEN" | grep -q '^{'; then
             echo "FAIL: API login failed after decoder install: $TOKEN"; exit 1
-          fi          replay() {
+          fi
+          # last guard: the logtest probes need analysisd alive — if it died
+          # between the wait loop and here the probes would read as a false
+          # EGRESS-STILL-BLIND; fail loudly instead
+          if ! docker exec "$WAZUH_CONTAINER" ps aux 2>/dev/null | grep -v grep | grep wazuh-analysisd >/dev/null 2>&1; then
+            if ! docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control status 2>/dev/null | grep "analysisd.*running" >/dev/null 2>&1; then
+              egress_decoder_rejected
+            fi
+          fi
+          replay() {
             jq -n --rawfile e "$1" '{event: $e, log_format: "log", location: "/var/log/audit/audit.log"}' > body.json
             curl -sk -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
               -X PUT "$WAZUH_API/logtest" -d @body.json
