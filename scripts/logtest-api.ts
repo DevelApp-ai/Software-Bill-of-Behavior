@@ -77,6 +77,14 @@ export interface TargetSpec {
   sustainedCorpus: string | null;
   /** informational rules allowed to alert on the benign corpus (k8s attribution) */
   attributionInfoIds: string[];
+  /**
+   * auditd corpora: group records per audit serial into ONE multi-line log
+   * event (the production agent shape — reassembly-lab, issue #50). The
+   * wazuh-logtest API accepts multi-line `event` strings and the shipped
+   * auditd decoder family co-decodes them (audit.key + audit.file.name /
+   * static srcip in one event), which the KEY-scoped sbob base rules require.
+   */
+  joined: boolean;
 }
 
 export const TARGETS: Record<string, TargetSpec> = {
@@ -91,6 +99,7 @@ export const TARGETS: Record<string, TargetSpec> = {
     sustainedIds: ["100012", "100022", "100032", "100009"],
     sustainedCorpus: "test/corpus/redis-sustained.audit",
     attributionInfoIds: [],
+    joined: true,
   },
   windows: {
     benign: "test/corpus/redis-benign.win.jsonl",
@@ -101,6 +110,7 @@ export const TARGETS: Record<string, TargetSpec> = {
     sustainedIds: ["100017", "100027", "100037"],
     sustainedCorpus: null, // replay the drift corpus 8x — windows has no overlay shadowing
     attributionInfoIds: [],
+    joined: false,
   },
   k8s: {
     benign: "test/corpus/redis-benign.k8s.audit",
@@ -112,6 +122,7 @@ export const TARGETS: Record<string, TargetSpec> = {
     sustainedCorpus: "test/corpus/redis-sustained.audit",
     // tier-1 cgroup attribution is INERT on 4.14.6 (informational only)
     attributionInfoIds: ["100070", "100071", "100073", "100074"],
+    joined: true,
   },
   // PHP2Shell scenario (CVE-2026-109618 / CVE-2026-109619) — php-fpm slot 1
   php: {
@@ -123,6 +134,7 @@ export const TARGETS: Record<string, TargetSpec> = {
     sustainedIds: ["100112", "100122", "100132", "100109"],
     sustainedCorpus: "test/corpus/php-sustained.audit",
     attributionInfoIds: [],
+    joined: true,
   },
 };
 
@@ -138,6 +150,35 @@ export function corpusLines(text: string): string[] {
     .split("\n")
     .map((l) => l.trim())
     .filter((l) => l.length > 0 && !l.startsWith("#"));
+}
+
+/**
+ * Group auditd corpus records per audit serial into one multi-line event per
+ * serial (issue #50: the production agent shape). Records of one serial share
+ * the msg=audit(<epoch>:<serial>) stamp; the group keeps corpus order and is
+ * joined with single newlines, exactly like a reassembled agent log entry.
+ * Lines without a serial stamp (none in the committed corpora) pass through
+ * unchanged as their own event.
+ */
+export function groupAuditEvents(lines: readonly string[]): string[] {
+  const serialRe = /msg=audit\(([0-9]+(?:\.[0-9]+)?:\d+)\)/;
+  const groups = new Map<string, string[]>();
+  const order: string[] = [];
+  for (const line of lines) {
+    const m = serialRe.exec(line);
+    if (m === null) {
+      order.push(`__line__:${line.length}:${order.length}`);
+      groups.set(order[order.length - 1]!, [line]);
+      continue;
+    }
+    const key = m[1]!;
+    if (!groups.has(key)) {
+      groups.set(key, []);
+      order.push(key);
+    }
+    groups.get(key)!.push(line);
+  }
+  return order.map((k) => groups.get(k)!.join("\n"));
 }
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -434,7 +475,10 @@ export async function main(): Promise<number> {
   const cfg = parsed.config;
   const spec = TARGETS[cfg.target]!;
   const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
-  const read = (p: string): string[] => corpusLines(readFileSync(join(repoRoot, p), "utf8"));
+  const read = (p: string): string[] => {
+    const lines = corpusLines(readFileSync(join(repoRoot, p), "utf8"));
+    return spec.joined ? groupAuditEvents(lines) : lines;
+  };
 
   const transport = makeTransport(cfg.verifyTls, spec.logFormat, spec.location);
   let jwt: string;
