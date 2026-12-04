@@ -1,0 +1,184 @@
+name: SBoB reassembly lab (audit multi-record event coexistence, issue #50)
+# Answers the open question in issue #50: does the SHIPPED auditd decoder
+# family on wazuh 4.14.6 decode a multi-record audit event (SYSCALL line +
+# PATH line, one log entry — the production agent shape) so that audit.key
+# (from the SYSCALL record) and audit.directory.name (from the PATH record)
+# coexist in ONE decoded event? If yes, key-scoping the opens/egress base
+# rules is viable in production and the cross-bundle shadowing class can be
+# fixed (option 1); the line-by-line logtest replay is then the thing that
+# must group records per serial.
+#
+# Probes (both ride the shipped 'audit' group, no custom decoders):
+#   999982  key-only control: matches audit.key on the bare SYSCALL line —
+#           MUST fire in every mode; if it does not, the mechanics failed
+#           and the measurement is void (lane fails loudly).
+#   999981  key+path probe: requires audit.key AND audit.directory.name in
+#           the same decoded event — the reassembly measurement.
+#
+# Verdicts (lane is GREEN in both cases — this is a measurement, not a gate):
+#   REASSEMBLY-SUPPORTED   joined event fires 999981; single lines do not
+#   NO-REASSEMBLY          joined event does not fire 999981
+# The verdict is posted as a PR comment (GH_TOKEN) for issue #50 follow-up.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "47 3 * * *"   # nightly (UTC), after lab-validate (03:17)
+  pull_request:
+    paths:
+      - ".github/workflows/reassembly-lab.yml"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  WAZUH_IMAGE: wazuh/wazuh-manager:4.14.6
+  WAZUH_CONTAINER: sbob-wazuh-manager-reassembly
+  WAZUH_API: https://localhost:55000
+  WAZUH_API_USER: wazuh
+  WAZUH_API_PASS: wazuh
+
+jobs:
+  reassembly-lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Start the disposable Wazuh manager (4.14.6)
+        run: |
+          docker pull "$WAZUH_IMAGE"
+          docker run -d --name "$WAZUH_CONTAINER" \
+            --ulimit nofile=458752:458752 \
+            --cap-add=SYS_RESOURCE \
+            -p 1514:1514 -p 1515:1515 -p 55000:55000 \
+            "$WAZUH_IMAGE"
+          for i in $(seq 1 96); do
+            code=$(curl -sk -o /dev/null -w '%{http_code}' "$WAZUH_API" || true)
+            if [ "$code" != "000" ] && [ -n "$code" ]; then echo "manager API up (HTTP $code)"; exit 0; fi
+            sleep 5
+          done
+          echo "FAIL: manager API did not come up"
+          docker logs --tail 60 "$WAZUH_CONTAINER" || true
+          exit 1
+
+      - name: Install the probe rules (shipped audit group, no custom decoders)
+        run: |
+          cat > sbob_reassembly_lab.xml <<'XML'
+          <group name="sbob,reassembly-lab,">
+            <rule id="999982" level="3">
+              <if_group>audit</if_group>
+              <field name="audit.key">^sbob-reassembly-probe$</field>
+              <description>REASSEMBLY LAB control: audit.key matched (key-only, any mode)</description>
+            </rule>
+                        <rule id="999981" level="5">
+              <if_group>audit</if_group>
+              <field name="audit.key">^sbob-reassembly-probe$</field>
+              <field name="audit.file.name">^/etc/passwd$</field>
+              <description>REASSEMBLY LAB probe (file): audit.key AND audit.file.name coexist in ONE decoded event</description>
+            </rule>
+            <rule id="999980" level="5">
+              <if_group>audit</if_group>
+              <field name="audit.key">^sbob-reassembly-probe$</field>
+              <field name="audit.directory.name">/etc/passwd</field>
+              <description>REASSEMBLY LAB probe (directory): audit.key AND audit.directory.name coexist in ONE decoded event</description>
+            </rule>
+          </group>
+          XML
+          docker cp sbob_reassembly_lab.xml "$WAZUH_CONTAINER:/var/ossec/etc/rules/sbob_reassembly_lab.xml"
+          docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control restart || echo "restart rc=$? (probe below is the gate)"
+          code=000
+          for i in $(seq 1 60); do
+            code=$(curl -sk -o /dev/null -w '%{http_code}' "$WAZUH_API" || true)
+            if [ "$code" != "000" ] && [ -n "$code" ]; then break; fi
+            sleep 5
+          done
+          [ "$code" = "000" ] && { echo "FAIL: API did not return after restart"; exit 1; }
+          docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control status 2>/dev/null | grep -q "analysisd.*running" \
+            || { echo "FAIL: analysisd not running — ruleset rejected"; docker exec "$WAZUH_CONTAINER" sh -c 'tail -30 /var/ossec/logs/ossec.log'; exit 1; }
+          echo "probe rules loaded"
+
+      - name: Build the probe events
+        run: |
+          cat > syscall-line.txt <<'EV'
+          type=SYSCALL msg=audit(1700000001.100:2001): arch=c000003e syscall=openat success=yes exit=3 a0=ffffff9c a1=7f00a1b2c3d a2=0 a3=0 items=1 ppid=4242 pid=4243 auid=0 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=pts0 ses=1 comm="cat" exe="/usr/bin/cat" subj=unconfined key="sbob-reassembly-probe"
+          EV
+          cat > path-line.txt <<'EV'
+          type=PATH msg=audit(1700000001.100:2001): item=0 name="/etc/passwd" inode=12345 dev=08:01 mode=0100644 ouid=0 ogid=0 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+          EV
+          # the production agent shape: both records of one audit serial in ONE log entry
+          cat syscall-line.txt path-line.txt > joined-event.txt
+          wc -l syscall-line.txt path-line.txt joined-event.txt
+
+      - name: Replay through PUT /logtest (shipped auditd decoder family)
+        run: |
+          set -o pipefail
+          # wazuh 4.14 API: basic auth is rejected on /logtest — get a JWT first
+          # (same dance as scripts/logtest-api.ts: POST /security/user/authenticate?raw=true)
+          TOKEN=$(curl -sk -u "$WAZUH_API_USER:$WAZUH_API_PASS" -X POST "$WAZUH_API/security/user/authenticate?raw=true")
+          if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ] || echo "$TOKEN" | grep -q '^{'; then
+            echo "FAIL: API login failed: $TOKEN"; exit 1
+          fi
+          replay() { # $1 = event file -> stdout = response JSON
+            jq -n --rawfile e "$1" '{event: $e, log_format: "log", location: "/var/log/audit/audit.log"}' > body.json
+            curl -sk -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+              -X PUT "$WAZUH_API/logtest" -d @body.json
+          }
+          fired() { # $1 = response JSON, $2 = rule id -> exit 0 if the rule fired
+            echo "$1" | jq -e --arg id "$2" '(.data.output.rule.id // .data.rule.id // .alert.rule.id // empty | tostring) == $id' >/dev/null
+          }
+          J=$(replay joined-event.txt)     || { echo "FAIL: joined replay transport error"; echo "$J"; exit 1; }
+          S=$(replay syscall-line.txt)     || { echo "FAIL: syscall replay transport error"; echo "$S"; exit 1; }
+          P=$(replay path-line.txt)        || { echo "FAIL: path replay transport error"; echo "$P"; exit 1; }
+          echo "--- joined event response (alert + decoded output) ---"
+          echo "$J" | head -c 3000
+          echo "--- bare SYSCALL line response ---"
+          echo "$S" | head -c 1000
+          echo "--- bare PATH line response ---"
+          echo "$P" | head -c 1000
+          echo "--- manager ossec.log (logtest/decoder diagnostics) ---"
+          docker exec "$WAZUH_CONTAINER" sh -c 'grep -iE "logtest|audit" /var/ossec/logs/ossec.log | tail -30' || true
+
+          ctrl_sys=$(fired "$S" 999982 && echo yes || echo no)
+          ctrl_join=$( { fired "$J" 999982 || fired "$J" 999981 || fired "$J" 999980; } && echo yes || echo no)
+          probe_join=$( { fired "$J" 999981 || fired "$J" 999980; } && echo yes || echo no)
+          probe_path=$(fired "$P" 999981 && echo yes || echo no)
+          {
+            echo "control 999982 (key-only) on bare SYSCALL line: $ctrl_sys"
+            echo "control 999982 (key-only) on joined event:      $ctrl_join"
+            echo "probe   999981/999980 (key+path) on joined event: $probe_join"
+            echo "probe   999981 (key+path) on bare PATH line:     $probe_path"
+          } | tee probe-results.txt
+
+          # mechanics must hold, else the measurement is void
+          [ "$ctrl_sys" = yes ] || { echo "FAIL: control rule did not fire on the bare SYSCALL line — mechanics broken (rule not loaded / decoder mismatch)"; exit 1; }
+          [ "$ctrl_join" = yes ] || { echo "FAIL: control rule did not fire on the joined event — mechanics broken"; exit 1; }
+          [ "$probe_path" = no ] || { echo "FAIL: probe fired on the bare PATH line — audit.key somehow present on a PATH-only event; investigate"; exit 1; }
+
+          if [ "$probe_join" = yes ]; then
+            echo "VERDICT: REASSEMBLY-SUPPORTED — the shipped auditd decoder family co-decodes audit.key and audit.directory.name in one multi-record event (wazuh 4.14.6, manager logtest API). Key-scoped opens/egress base rules are viable in production (issue #50 option 1); the line-by-line replay harnesses must group records per serial." | tee verdict.txt
+          else
+            echo "VERDICT: NO-REASSEMBLY — the manager does not co-decode key+path for multi-record events via logtest; key-scoped bases would not match in this replay model (issue #50 option 1 blocked on this surface; option 2 lint remains)." | tee verdict.txt
+          fi
+
+      - name: Post the verdict to the PR
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          {
+            echo "## reassembly-lab verdict (issue #50 evidence)"
+            echo '~~~'
+            cat probe-results.txt 2>/dev/null || true
+            cat verdict.txt 2>/dev/null || echo "(lane did not reach a verdict — see the job log)"
+            echo '~~~'
+          } > verdict.md
+          cat verdict.md
+          jq -n --rawfile body verdict.md '{body: $body}' > payload.json
+          pcode=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            -d @payload.json || true)
+          echo "verdict comment POST -> HTTP ${pcode:-none}"
