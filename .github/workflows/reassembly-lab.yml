@@ -107,9 +107,15 @@ jobs:
       - name: Replay through PUT /logtest (shipped auditd decoder family)
         run: |
           set -o pipefail
+          # wazuh 4.14 API: basic auth is rejected on /logtest — get a JWT first
+          # (same dance as scripts/logtest-api.ts: POST /security/user/authenticate?raw=true)
+          TOKEN=$(curl -sk -u "$WAZUH_API_USER:$WAZUH_API_PASS" -X POST "$WAZUH_API/security/user/authenticate?raw=true")
+          if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ] || echo "$TOKEN" | grep -q '^{'; then
+            echo "FAIL: API login failed: $TOKEN"; exit 1
+          fi
           replay() { # $1 = event file -> stdout = response JSON
             jq -n --rawfile e "$1" '{event: $e, log_format: "log", location: "/var/log/audit/audit.log"}' > body.json
-            curl -sk -u "$WAZUH_API_USER:$WAZUH_API_PASS" -H "Content-Type: application/json" \
+            curl -sk -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
               -X PUT "$WAZUH_API/logtest" -d @body.json
           }
           fired() { # $1 = response JSON, $2 = rule id -> exit 0 if the rule fired
