@@ -23,6 +23,15 @@ name: SBoB reassembly lab (audit multi-record event coexistence, issue #50)
 #           STATIC srcip in the same decoded event (the SOCKADDR record's
 #           saddr= hex) — the egress reassembly measurement (issue #50: the
 #           egress base must be key-scoped in the joined shape too).
+#   999977  srcip-only probe (NO audit.key condition): isolates whether the
+#           saddr hex reaches the STATIC srcip per event shape — replayed on
+#           the bare SOCKADDR line, on the joined egress event, and on a
+#           joined egress event carrying an UNRELATED key (no key-scoped lab
+#           rule can fire there, so a hit is pure srcip evidence). The run of
+#           2026-12-04 returned NO-REASSEMBLY (egress) on the 999979 probe,
+#           so this census round ALSO dumps the shipped audit-family decoder
+#           definitions that mention SOCKADDR/saddr and the full logtest
+#           responses of both egress shapes into the verdict comment.
 #
 # Verdicts (lane is GREEN in both cases — this is a measurement, not a gate):
 #   REASSEMBLY-SUPPORTED   joined event fires 999981; single lines do not
@@ -105,6 +114,11 @@ jobs:
               <list field="srcip" lookup="match_key">etc/lists/sbob/reassembly_egress</list>
               <description>REASSEMBLY LAB egress probe: audit.key AND the SOCKADDR saddr hex (static srcip) coexist in ONE decoded event</description>
             </rule>
+            <rule id="999977" level="3">
+              <if_group>audit</if_group>
+              <list field="srcip" lookup="match_key">etc/lists/sbob/reassembly_egress</list>
+              <description>REASSEMBLY LAB srcip-only probe (no key condition): the saddr hex reached the STATIC srcip in this event shape</description>
+            </rule>
           </group>
           XML
           docker cp sbob_reassembly_lab.xml "$WAZUH_CONTAINER:/var/ossec/etc/rules/sbob_reassembly_lab.xml"
@@ -149,7 +163,12 @@ jobs:
           type=SOCKADDR msg=audit(1700000002.200:2002): saddr=020001BB7F0000010000000000000000
           EV
           cat egress-syscall-line.txt sockaddr-line.txt > joined-egress-event.txt
-          wc -l syscall-line.txt path-line.txt joined-event.txt egress-syscall-line.txt sockaddr-line.txt joined-egress-event.txt
+          # isolation variant: same joined shape, UNRELATED audit key — no
+          # key-scoped lab rule can fire on it, so a 999977 hit there is pure
+          # srcip evidence, unshadowed by the 999978 control
+          sed 's/sbob-reassembly-egress/sbob-reassembly-unrelated/' egress-syscall-line.txt > egress-syscall-unrelated.txt
+          cat egress-syscall-unrelated.txt sockaddr-line.txt > joined-egress-unrelated-event.txt
+          wc -l syscall-line.txt path-line.txt joined-event.txt egress-syscall-line.txt sockaddr-line.txt joined-egress-event.txt egress-syscall-unrelated.txt
 
       - name: Replay through PUT /logtest (shipped auditd decoder family)
         run: |
@@ -174,6 +193,7 @@ jobs:
           JE=$(replay joined-egress-event.txt) || { echo "FAIL: joined egress replay transport error"; echo "$JE"; exit 1; }
           SE=$(replay egress-syscall-line.txt) || { echo "FAIL: egress syscall replay transport error"; echo "$SE"; exit 1; }
           PE=$(replay sockaddr-line.txt)      || { echo "FAIL: sockaddr replay transport error"; echo "$PE"; exit 1; }
+          XE=$(replay joined-egress-unrelated-event.txt) || { echo "FAIL: joined egress (unrelated key) replay transport error"; echo "$XE"; exit 1; }
           echo "--- joined event response (alert + decoded output) ---"
           echo "$J" | head -c 3000
           echo "--- bare SYSCALL line response ---"
@@ -184,6 +204,8 @@ jobs:
           echo "$JE" | head -c 3000
           echo "--- bare SOCKADDR line response ---"
           echo "$PE" | head -c 1000
+          echo "--- joined EGRESS event with UNRELATED key (isolation variant) ---"
+          echo "$XE" | head -c 1000
           echo "--- manager ossec.log (logtest/decoder diagnostics) ---"
           docker exec "$WAZUH_CONTAINER" sh -c 'grep -iE "logtest|audit" /var/ossec/logs/ossec.log | tail -30' || true
 
@@ -195,6 +217,10 @@ jobs:
           egress_ctrl_join=$( { fired "$JE" 999978 || fired "$JE" 999979; } && echo yes || echo no)
           egress_probe_join=$(fired "$JE" 999979 && echo yes || echo no)
           egress_probe_sockaddr=$(fired "$PE" 999979 && echo yes || echo no)
+          srcip_only_sockaddr=$(fired "$PE" 999977 && echo yes || echo no)
+          srcip_only_join=$(fired "$JE" 999977 && echo yes || echo no)
+          srcip_only_unrelated=$(fired "$XE" 999977 && echo yes || echo no)
+          unrelated_key_ctrl=$(fired "$XE" 999978 && echo yes || echo no)
           {
             echo "control  999982 (key-only) on bare SYSCALL line: $ctrl_sys"
             echo "control  999982 (key-only) on joined event:      $ctrl_join"
@@ -204,6 +230,22 @@ jobs:
             echo "control  999978 (egress key-only) on joined egress event:      $egress_ctrl_join"
             echo "probe    999979 (key+srcip) on joined egress event:          $egress_probe_join"
             echo "probe    999979 (key+srcip) on bare SOCKADDR line:           $egress_probe_sockaddr"
+            echo "probe    999977 (srcip-only, no key) on bare SOCKADDR line:       $srcip_only_sockaddr"
+            echo "probe    999977 (srcip-only, no key) on joined egress event:      $srcip_only_join (informational: 999978 also fires there)"
+            echo "probe    999977 (srcip-only, no key) on joined egress, other key: $srcip_only_unrelated (isolated: no key-scoped rule can fire)"
+            echo "control  999978 on joined egress, other key:                     $unrelated_key_ctrl (must be no)"
+            echo ""
+            echo "census   shipped audit-family decoder definitions mentioning SOCKADDR/saddr:"
+            docker exec "$WAZUH_CONTAINER" sh -c 'grep -rn -B3 -A14 "SOCKADDR" /var/ossec/ruleset/decoders/ 2>/dev/null | head -c 3500' || true
+            echo ""
+            echo "census   joined egress event (probe key) — full logtest response:"
+            echo "$JE" | head -c 2500
+            echo ""
+            echo "census   bare SOCKADDR line — full logtest response:"
+            echo "$PE" | head -c 2500
+            echo ""
+            echo "census   joined egress event (unrelated key) — full logtest response:"
+            echo "$XE" | head -c 2500
           } | tee probe-results.txt
 
           # mechanics must hold, else the measurement is void
@@ -212,6 +254,7 @@ jobs:
           [ "$probe_path" = no ] || { echo "FAIL: probe fired on the bare PATH line — audit.key somehow present on a PATH-only event; investigate"; exit 1; }
           [ "$egress_ctrl_sys" = yes ] || { echo "FAIL: egress control rule did not fire on the bare egress SYSCALL line — egress mechanics broken (rule not loaded / CDB list not declared)"; exit 1; }
           [ "$egress_ctrl_join" = yes ] || { echo "FAIL: egress control rule did not fire on the joined egress event — egress mechanics broken"; exit 1; }
+          [ "$unrelated_key_ctrl" = no ] || { echo "FAIL: egress key control fired on an UNRELATED key — probe isolation broken, census void"; exit 1; }
 
           if [ "$probe_join" = yes ]; then
             echo "VERDICT: REASSEMBLY-SUPPORTED (opens) — the shipped auditd decoder family co-decodes audit.key and audit.file.name in one multi-record event (wazuh 4.14.6, manager logtest API). Key-scoped opens base rules are viable in production (issue #50 option 1); the replay harnesses group records per serial." | tee verdict.txt
@@ -221,7 +264,7 @@ jobs:
           if [ "$egress_probe_join" = yes ]; then
             echo "VERDICT: REASSEMBLY-SUPPORTED (egress) — the SOCKADDR record's saddr= hex co-decodes into the STATIC srcip of the same joined event that carries audit.key, so the key-scoped egress base + srcip CDB drift chain works in the production shape (issue #50)." | tee -a verdict.txt
           else
-            echo "VERDICT: NO-REASSEMBLY (egress) — the joined event does NOT carry the SOCKADDR srcip alongside audit.key; a key-scoped egress base would be production-blind. Investigate before relying on key-scoped egress rules (issue #50)." | tee -a verdict.txt
+            echo "VERDICT: NO-REASSEMBLY (egress) — the joined event does NOT carry the SOCKADDR srcip alongside audit.key; a key-scoped egress base would be production-blind. Investigate before relying on key-scoped egress rules (issue #50). The srcip-only probes (999977) and the field census above say which shapes decode srcip at all." | tee -a verdict.txt
           fi
 
       - name: Post the verdict to the PR
