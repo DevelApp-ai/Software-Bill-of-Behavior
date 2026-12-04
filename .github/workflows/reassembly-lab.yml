@@ -119,11 +119,13 @@ jobs:
           S=$(replay syscall-line.txt)     || { echo "FAIL: syscall replay transport error"; echo "$S"; exit 1; }
           P=$(replay path-line.txt)        || { echo "FAIL: path replay transport error"; echo "$P"; exit 1; }
           echo "--- joined event response (alert + decoded output) ---"
-          echo "$J" | jq '{data: .data}' | head -c 4000
+          echo "$J" | head -c 3000
           echo "--- bare SYSCALL line response ---"
-          echo "$S" | jq '{data: .data}' | head -c 1000
+          echo "$S" | head -c 1000
           echo "--- bare PATH line response ---"
-          echo "$P" | jq '{data: .data}' | head -c 1000
+          echo "$P" | head -c 1000
+          echo "--- manager ossec.log (logtest/decoder diagnostics) ---"
+          docker exec "$WAZUH_CONTAINER" sh -c 'grep -iE "logtest|audit" /var/ossec/logs/ossec.log | tail -30' || true
 
           ctrl_sys=$(fired "$S" 999982 && echo yes || echo no)
           ctrl_join=$(fired "$J" 999982 && echo yes || echo no)
