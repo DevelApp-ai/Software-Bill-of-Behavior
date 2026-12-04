@@ -100,19 +100,24 @@ test("overlays emitted only when the parent drift rule exists (redis: opens+egre
   assert.ok(!xml.includes('id="100004"'));
 });
 
-test("overlay watchlist regexes are quote-anchored (audit.directory.name carries quotes)", () => {
+test("overlay watchlist regexes are anchored on audit.file.name (unquoted joined-event PATH decode, issue #50)", () => {
   const sensitive = new RegExp(SENSITIVE_PATH_REGEX);
-  const q = (x: string) => JSON.stringify(x); // the field decodes WITH quotes
-  assert.ok(sensitive.test(q("/etc/shadow")));
-  assert.ok(sensitive.test(q("/root/.ssh/authorized_keys")));
-  assert.ok(sensitive.test(q("/home/redis/.ssh/id_rsa")));
-  assert.ok(!sensitive.test(q("/etc/passwd")), "passwd is not on the watchlist");
-  assert.ok(!sensitive.test(q("/data/dump.rdb")), "workload data is not sensitive");
-  assert.ok(!sensitive.test("/etc/shadow"), "unquoted spelling must NOT match (quote-anchored)");
+  assert.ok(sensitive.test("/etc/shadow"));
+  assert.ok(sensitive.test("/root/.ssh/authorized_keys"));
+  assert.ok(sensitive.test("/home/redis/.ssh/id_rsa"));
+  assert.ok(sensitive.test("/etc/ssh/ssh_host_rsa_key"));
+  assert.ok(sensitive.test("/etc/sudoers.d/extra"));
+  assert.ok(!sensitive.test("/etc/passwd"), "passwd is not on the watchlist");
+  assert.ok(!sensitive.test("/data/dump.rdb"), "workload data is not sensitive");
+  assert.ok(!sensitive.test('/etc/shadow-extra'), "watchlist is end-anchored");
+  // the QUOTED spelling must NOT match: audit.directory.name (quoted) only
+  // appears for a PATH record fed as a lone line — the replay harnesses group
+  // records per serial and the joined decode lands in audit.file.name
+  assert.ok(!sensitive.test(JSON.stringify("/etc/shadow")), "quoted spelling must NOT match (issue #50 shape)");
   const sa = new RegExp(SA_TOKEN_PATH_REGEX);
-  assert.ok(sa.test(q("/var/run/secrets/kubernetes.io/serviceaccount/token")));
-  assert.ok(sa.test(q("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")));
-  assert.ok(!sa.test(q("/var/run/secrets/kubernetes.io/serviceaccount/other")));
+  assert.ok(sa.test("/var/run/secrets/kubernetes.io/serviceaccount/token"));
+  assert.ok(sa.test("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"));
+  assert.ok(!sa.test("/var/run/secrets/kubernetes.io/serviceaccount/other"));
 });
 
 test("(0,3) kubernetes-api overlay deletion is documented (srcip is a static field)", () => {

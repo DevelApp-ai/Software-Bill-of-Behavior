@@ -453,7 +453,8 @@
     "wazuh-4.14: frequency/timeframe are rule attributes; sustained children correlate via if_matched_sid + same_field (srcip correlation uses same_srcip)",
     "wazuh-4.14: correlation context accumulates only while the parent rule WINS the matched-rule selection — when a level-12 signature overlay wins the event (e.g. sensitive-file), the drift-parent sustained rule cannot fire; overlay repetition is escalated by the (0,9) sustained-signature child (issue #42)",
     "wazuh-4.14: CDB lists must be declared with <list> elements in the manager's ossec.conf (ossec.conf-relative 'etc/lists/…' spelling); an undeclared list is a loader warning and the rule is ignored",
-    "wazuh-4.14: opens values decode WITH surrounding quotes (audit.directory.name) — the opens allowlist is a quote-anchored PCRE2 negation, not a CDB list",
+    "wazuh-4.14: multi-record audit events reassemble into ONE decoded event (issue #50, reassembly-lab PR #51): audit.key (SYSCALL) and audit.file.name (PATH, UNQUOTED) co-decode — the opens allowlist is an anchored PCRE2 negation on audit.file.name, not a CDB list",
+    "wazuh-4.14: opens/egress base rules are KEY-scoped (sbob-open / sbob-connect, like the exec base) — joined events decode audit.type=SYSCALL, and key-scoping lets multiple workload bundles coexist on one manager without cross-bundle rule shadowing (issue #50)",
     "wazuh-4.14: egress allowlist keys are saddr hex spellings (padded 32-hex + truncated 16-hex) matched on the STATIC srcip field via a CDB list (PCRE2 on static fields is rejected; list lookups are allowed)"
   ],
   "labValidation": "validated",

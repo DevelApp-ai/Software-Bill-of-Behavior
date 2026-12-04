@@ -114,12 +114,14 @@ test("fail-closed execs: only the php-fpm binary is declared — any /bin/sh is 
 
 test("opens allowlist: exact + wildcard open patterns live in the rule regex (no opens CDB on 4.14)", () => {
   const m = byPath(phpBundle());
-  assert.ok(!m.has("wazuh/lists/sbob/php-fpm/opens"), "no opens list (audit.directory.name decodes quote-wrapped)");
+  assert.ok(!m.has("wazuh/lists/sbob/php-fpm/opens"), "no opens list (CDB keys are exact-only; wildcards live in the rule regex)");
   const xml = m.get("wazuh/rules/sbob/100100_php-fpm_linux.xml")!;
-  // quote-anchored negated alternation: audit.directory.name decodes WITH quotes
-  assert.ok(xml.includes('^"(?!/etc/resolv'), "quote-anchored negation present");
-  assert.ok(xml.includes('/var/www/html/[^/"]+(?:/[^/"]+)*"$'), "web root wildcard in the rule regex");
-  assert.ok(xml.includes('/var/lib/php/sessions/[^/"]+(?:/[^/"]+)*"$'), "session dir wildcard in the rule regex");
+  // anchored negated alternation on audit.file.name (UNQUOTED joined-event
+  // PATH decode, issue #50 — reassembly-lab PR #51)
+  assert.ok(xml.includes('<field name="audit.file.name" type="pcre2">^(?!(?:'), "anchored negation on audit.file.name present");
+  assert.ok(xml.includes('/var/www/html/[^/]+(?:/[^/]+)*$'), "web root wildcard in the rule regex");
+  assert.ok(xml.includes('/var/lib/php/sessions/[^/]+(?:/[^/]+)*$'), "session dir wildcard in the rule regex");
+  assert.ok(!xml.includes("audit.directory.name"), "no reference to the quoted line-by-line PATH field");
 });
 
 test("egress/ingress CDB: internal memcache declared as saddr hex keys, nginx frontends inbound", () => {

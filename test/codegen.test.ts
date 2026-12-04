@@ -137,11 +137,28 @@ test("rule XML: base/drift/sustained chain with correct ids and lookups (wazuh 4
   // execs drift: CDB not_match_key over the exact list on audit.exe
   assert.ok(xml.includes('<rule  id="100011"'));
   assert.ok(xml.includes('<list field="audit.exe" lookup="not_match_key">etc/lists/sbob/redis/execs</list>'));
-  // opens drift: quote-anchored negated alternation (audit.directory.name keeps
-  // its quotes); NO opens CDB list
+  // opens base is KEY-scoped (issue #50 option 1): joined multi-record events
+  // decode audit.type=SYSCALL, so a route-based (type=PATH) base would never
+  // match the production shape — and key-scoping is what lets two workload
+  // bundles coexist on one manager without cross-bundle rule shadowing
+  assert.ok(xml.includes('<rule  id="100020"'));
+  assert.ok(xml.includes('<field name="audit.key" type="pcre2">^sbob-open(?:-redis)?$</field>'), "opens base scoped on the sbob-open audit key");
+  {
+    const base = xml.match(/<rule  id="100020"[\s\S]*?<\/rule>/)![0]!;
+    assert.ok(!base.includes("audit.type"), "opens base no longer routes on record type");
+    assert.ok(!base.includes("audit.directory.name"), "opens base no longer scopes on the quoted line-by-line PATH field");
+  }
+  // opens drift: anchored negated alternation on audit.file.name (UNQUOTED
+  // joined-event PATH decode, issue #50); NO opens CDB list
   assert.ok(xml.includes('<rule  id="100021"'));
-  assert.ok(xml.includes(`^"(?!/etc/resolv\\.conf"$|/data/[^/"]+(?:/[^/"]+)*"$)[^"]+"$`), "quote-anchored negated allow-alternation present");
+  assert.ok(xml.includes('<field name="audit.file.name" type="pcre2">^(?!(?:/etc/resolv\\.conf$|/data/[^/]+(?:/[^/]+)*$)).+$</field>'), "anchored negated allow-alternation on audit.file.name present");
   assert.ok(!xml.includes("lists/sbob/redis/opens"), "no opens CDB reference");
+  // egress base is KEY-scoped like the exec base (issue #50 option 1): joined
+  // events decode audit.type=SYSCALL (the SOCKADDR record co-decodes saddr=
+  // hex into the static srcip of the SAME event), so the route-based base is
+  // gone; key-scoping removes the cross-bundle shadowing class
+  assert.ok(xml.includes('<rule  id="100030"'));
+  assert.ok(xml.includes('<field name="audit.key" type="pcre2">^sbob-connect(?:-redis)?$</field>'), "egress base scoped on the sbob-connect audit key");
   // egress drift: CDB on the STATIC srcip field (list lookups on static fields
   // are allowed; PCRE2 on static fields is not) keyed by saddr hex spellings
   assert.ok(xml.includes('<rule  id="100031"'));
@@ -199,4 +216,67 @@ test("manifest: workload scope, file inventory, and coverage notes", () => {
   assert.ok(manifest.coverageNotes.some((n: string) => n.startsWith("ingress:")));
   assert.ok(manifest.coverageNotes.some((n: string) => n.includes("capabilities: section-absent")));
   assert.equal(manifest.labValidation, "pending");
+});
+
+// ---------------------------------------------------------------------------
+// cross-bundle coexistence (issue #50): two workload bundles on ONE manager
+// ---------------------------------------------------------------------------
+
+test("two bundles on one manager: opens/egress bases are key-exclusive, so no cross-bundle shadowing (issue #50)", () => {
+  // the M9/NGINX2Root shape: two bundles installed together; the OLD
+  // route-based bases (audit.type=PATH / audit.type=SOCKADDR) both matched
+  // every record of their type and the lowest slot won the matched-rule
+  // selection, silently blinding the other workload's opens/egress chain.
+  // The KEY-scoped bases must be mutually exclusive per workload key.
+  const phpParsed = parseYaml(readFileSync(new URL("../sbobs/php-fpm.yaml", import.meta.url), "utf8"));
+  const phpBundleFiles = generateLinuxBundle(buildIR(validateSbob(phpParsed), phpParsed), makeAllocator("php-fpm", 1));
+  const redisXml = byPath(redisBundle()).get("wazuh/rules/sbob/100000_redis_linux.xml")!;
+  const phpXml = byPath(phpBundleFiles).get("wazuh/rules/sbob/100100_php-fpm_linux.xml")!;
+
+  const ruleSlice = (xml: string, id: number) => {
+    const m = xml.match(new RegExp(`<rule  id="${id}"[\\s\\S]*?</rule>`));
+    assert.ok(m !== null, `rule ${id} present`);
+    return m[0]!;
+  };
+
+  // every section base (exec 100000/100100, opens 100020/100120, egress
+  // 100030/100130) scopes on audit.key and carries NO record-type condition
+  for (const [xml, base, section] of [
+    [redisXml, 100000, "exec"], [redisXml, 100020, "opens"], [redisXml, 100030, "egress"],
+    [phpXml, 100100, "exec"], [phpXml, 100120, "opens"], [phpXml, 100130, "egress"],
+  ] as const) {
+    const base0 = ruleSlice(xml, base);
+    assert.ok(base0.includes('<field name="audit.key"'), `${section} base ${base} scopes on audit.key`);
+    assert.ok(!base0.includes("audit.type"), `${section} base ${base} does not route on record type`);
+  }
+
+  // key exclusivity: each workload's event keys only open its OWN bases
+  const keyRegexOf = (xml: string, id: number) => {
+    const m = ruleSlice(xml, id).match(/<field name="audit.key" type="pcre2">([^<]+)<\/field>/);
+    assert.ok(m !== null, `base ${id} carries an audit.key field condition`);
+    return new RegExp(m[1]!);
+  };
+  const redisOpen = keyRegexOf(redisXml, 100020);
+  const phpOpen = keyRegexOf(phpXml, 100120);
+  const redisEgress = keyRegexOf(redisXml, 100030);
+  const phpEgress = keyRegexOf(phpXml, 100130);
+  // Mode A keys carry the workload name; Mode B keys are bare — each base
+  // accepts its own spellings and rejects the other workload's
+  assert.ok(redisOpen.test("sbob-open-redis"));
+  assert.ok(redisOpen.test("sbob-open"));
+  assert.ok(!redisOpen.test("sbob-open-php-fpm"), "redis opens base must not match php-fpm events");
+  assert.ok(phpOpen.test("sbob-open-php-fpm"));
+  assert.ok(!phpOpen.test("sbob-open-redis"), "php-fpm opens base must not match redis events");
+  assert.ok(redisEgress.test("sbob-connect-redis"));
+  assert.ok(!redisEgress.test("sbob-connect-php-fpm"));
+  assert.ok(phpEgress.test("sbob-connect-php-fpm"));
+  assert.ok(!phpEgress.test("sbob-connect-redis"));
+
+  // drift children chain off their own base via if_sid and scope on the
+  // joined-shape path field (audit.file.name, unquoted — issue #50)
+  const redisOpenDrift = ruleSlice(redisXml, 100021);
+  assert.ok(redisOpenDrift.includes("<if_sid>100020</if_sid>"));
+  assert.ok(redisOpenDrift.includes('name="audit.file.name"'), "opens drift scopes on audit.file.name");
+  assert.ok(!redisXml.includes("audit.directory.name"), "no rule references the line-by-line quoted PATH field anymore");
+  assert.ok(!phpXml.includes("audit.directory.name"));
 });

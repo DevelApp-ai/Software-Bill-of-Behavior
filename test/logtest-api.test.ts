@@ -17,6 +17,7 @@ import {
   TARGETS,
   SUSTAINED_REPEATS_DEFAULT,
   corpusLines,
+  groupAuditEvents,
   extractRuleId,
   extractToken,
   extractMessages,
@@ -313,4 +314,44 @@ test("parseArgs: --help short-circuits with the usage banner", () => {
   assert.ok(!r.ok);
   assert.ok(r.usage);
   assert.match(r.error, /--target <linux\|windows\|k8s\|php>/);
+});
+
+// ---------------------------------------------------------------------------
+// per-serial grouping (issue #50: the production agent shape is the JOINED
+// multi-record event; the replay must group records per audit serial)
+// ---------------------------------------------------------------------------
+
+test("groupAuditEvents: records of one serial join into one multi-line event, order preserved", () => {
+  const lines = corpusLines(`
+type=SYSCALL msg=audit(1699999991.200:2002): arch=c000003e syscall=257 key="sbob-open-php-fpm"
+type=PATH msg=audit(1699999991.200:2002): item=0 name="/var/tmp/.php2shell.php"
+
+type=SYSCALL msg=audit(1699999992.300:2003): arch=c000003e syscall=42 key="sbob-connect-php-fpm"
+type=SOCKADDR msg=audit(1699999992.300:2003): saddr=0200115C2D9B940C0000000000000000
+`);
+  const events = groupAuditEvents(lines);
+  assert.equal(events.length, 2, "two serials -> two joined events");
+  assert.equal(events[0], 'type=SYSCALL msg=audit(1699999991.200:2002): arch=c000003e syscall=257 key="sbob-open-php-fpm"\ntype=PATH msg=audit(1699999991.200:2002): item=0 name="/var/tmp/.php2shell.php"');
+  assert.equal(events[1], 'type=SYSCALL msg=audit(1699999992.300:2003): arch=c000003e syscall=42 key="sbob-connect-php-fpm"\ntype=SOCKADDR msg=audit(1699999992.300:2003): saddr=0200115C2D9B940C0000000000000000');
+});
+
+test("groupAuditEvents: the FULL epoch:serial stamp is the group key (synthetic corpora reuse serials across events)", () => {
+  const lines = corpusLines(`
+type=SYSCALL msg=audit(1699999900.300:3000): syscall=257 key="sbob-open-redis"
+type=PATH msg=audit(1699999900.300:3000): name="/etc/shadow"
+
+type=SYSCALL msg=audit(1699999900.400:3000): syscall=42 key="sbob-connect-redis"
+type=SOCKADDR msg=audit(1699999900.400:3000): saddr=0200115CB9DC65040000000000000000
+`);
+  const events = groupAuditEvents(lines);
+  assert.equal(events.length, 2, "same serial, different epoch -> two events (no cross-event merge)");
+  assert.ok(events[0]!.includes("/etc/shadow"));
+  assert.ok(events[1]!.includes("SOCKADDR"));
+});
+
+test("groupAuditEvents: audit targets replay joined; the windows jsonl corpus stays one event per line", () => {
+  assert.equal(TARGETS.linux!.joined, true);
+  assert.equal(TARGETS.k8s!.joined, true);
+  assert.equal(TARGETS.php!.joined, true);
+  assert.equal(TARGETS.windows!.joined, false, "windows is eventchannel JSONL — no grouping");
 });

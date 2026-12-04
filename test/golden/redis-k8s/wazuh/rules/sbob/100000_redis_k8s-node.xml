@@ -32,39 +32,38 @@
     <description>SBoB sustained drift: repeated undeclared process execution on redis (8 in 120s)</description>
   </rule>
 
-  <!-- modes base on the ROUTE (record type + a quoted name), not the audit key: auditd interleaves the key only on the SYSCALL line; workload scoping via Mode A exe-filtered audit rules -->
+  <!-- KEY-scoped like the exec base (issue #50 option 1): in the production agent shape the auditd records of one serial are reassembled into ONE decoded event (audit.key from the SYSCALL record + audit.file.name from the PATH record co-decode — reassembly-lab, PR #51), and the joined event decodes audit.type=SYSCALL, so a route-based base (type=PATH) would never match; key-scoping also lets multiple workload bundles coexist on one manager without cross-bundle rule shadowing -->
   <rule  id="100020" level="0">
     <if_group>audit</if_group>
-    <field name="audit.type" type="pcre2">^PATH$</field>
-    <field name="audit.directory.name" type="pcre2">^"[^"]+"$</field>
+    <field name="audit.key" type="pcre2">^sbob-open(?:-redis)?$</field>
     <group>sbob,redis,sbob-open</group>
-    <description>SBoB base: PATH record observed (opens scope redis)</description>
+    <description>SBoB base: open event on sbob scope (opens redis)</description>
   </rule>
 
-  <!-- quote-anchored negation — audit.directory.name decodes WITH its quotes; no CDB list (quoted keys are fragile) -->
+  <!-- anchored negation on audit.file.name (UNQUOTED — joined multi-record decode, issue #50); no CDB list (exact-key lists cannot express the wildcard entries) -->
   <rule  id="100021" level="9">
     <if_sid>100020</if_sid>
-    <field name="audit.directory.name" type="pcre2">^"(?!/etc/resolv\.conf"$|/data/[^/"]+(?:/[^/"]+)*"$)[^"]+"$</field>
+    <field name="audit.file.name" type="pcre2">^(?!(?:/etc/resolv\.conf$|/data/[^/]+(?:/[^/]+)*$)).+$</field>
     <group>sbob,redis,sbob-drift,file-access</group>
     <mitre><id>T1005</id></mitre>
     <options>no_full_log</options>
-    <description>SBoB drift: file open $(audit.directory.name) not declared in opens[] of redis SBoB v0.0.4</description>
+    <description>SBoB drift: file open $(audit.file.name) not declared in opens[] of redis SBoB v0.0.4</description>
   </rule>
 
   <!-- if_matched_sid + same_field correlation (an empty same_field never correlates on wazuh 4.14). Note: the correlation context only accumulates while this rule's PARENT wins the matched-rule selection — when a higher-level signature overlay (e.g. (0,1) sensitive-file, level 12) wins the event, repetition is escalated by the (0,9) sustained-signature child instead (issue #42) -->
   <rule  id="100022" level="13" frequency="8" timeframe="120">
     <if_matched_sid>100021</if_matched_sid>
-    <same_field>audit.directory.name</same_field>
+    <same_field>audit.file.name</same_field>
     <group>sbob,redis,sbob-drift,file-access,sustained</group>
     <description>SBoB sustained drift: repeated undeclared file opens on redis (8 in 120s)</description>
   </rule>
 
-  <!-- SOCKADDR records decode saddr= hex into the STATIC srcip field (shipped auditd family) -->
+  <!-- KEY-scoped like the exec base (issue #50 option 1): the joined production event decodes audit.type=SYSCALL (the SOCKADDR record co-decodes saddr= hex into the STATIC srcip of the same event), so a route-based base (type=SOCKADDR) never matches the production shape; key-scoping also lets multiple egress-bearing bundles coexist on one manager without cross-bundle rule shadowing -->
   <rule  id="100030" level="0">
     <if_group>audit</if_group>
-    <field name="audit.type" type="pcre2">^SOCKADDR$</field>
+    <field name="audit.key" type="pcre2">^sbob-connect(?:-redis)?$</field>
     <group>sbob,redis,sbob-connect</group>
-    <description>SBoB base: outbound SOCKADDR observed (redis)</description>
+    <description>SBoB base: outbound connect event on sbob scope (egress redis)</description>
   </rule>
 
   <!-- CDB on the STATIC srcip field (PCRE2 conditions on static fields are rejected by analysisd; list lookups on static fields ARE allowed). The list keys are the saddr hex spellings (both padded + truncated) of the declared ip:port peers.  -->
@@ -183,36 +182,36 @@
     <description>SBoB signature: SCTP socket created on redis scope (sctp-socket policy, TDS 7.4) — comm $(audit.command), exe $(audit.exe)</description>
   </rule>
 
-  <!-- severity-raising overlay on the opens drift rule; watchlist per TDS 7.4, quote-anchored (audit.directory.name carries its quotes) -->
+  <!-- severity-raising overlay on the opens drift rule; watchlist per TDS 7.4, anchored on audit.file.name (unquoted joined-event PATH decode, issue #50) -->
   <rule  id="100001" level="12">
     <if_sid>100021</if_sid>
-    <field name="audit.directory.name" type="pcre2">^"(?:/etc/(?:shadow|gshadow|sudoers)(?:\.d/[^"]+)?|/root/\.ssh/[^"]+|/home/[^/]+/\.ssh/[^"]+|/etc/ssh/[^"]*_key[^"]*|[^"]*/id_(?:rsa|ed25519|ecdsa)(?:\.pub)?)"$</field>
+    <field name="audit.file.name" type="pcre2">^(?:/etc/(?:shadow|gshadow|sudoers)(?:\.d/.+)?|/root/\.ssh/.+|/home/[^/]+/\.ssh/.+|/etc/ssh/.*_key.*|.*/id_(?:rsa|ed25519|ecdsa)(?:\.pub)?)$</field>
     <group>sbob,redis,sbob-sig-sensitive-file-access</group>
     <group>sbob,redis,sbob-signature,file-access</group>
     <mitre><id>T1552.001</id></mitre>
     <options>no_full_log</options>
-    <description>SBoB signature: sensitive file $(audit.directory.name) accessed (sensitive-file-access policy, TDS 7.4)</description>
+    <description>SBoB signature: sensitive file $(audit.file.name) accessed (sensitive-file-access policy, TDS 7.4)</description>
   </rule>
 
   <!-- chains off the overlay (0,1), not the drift parent: wazuh 4.14 correlation context accumulates only while the parent rule WINS the matched-rule selection, and the level-12 overlay always outscores the level-9 drift rule; the drift-parent variant (2,2) covers non-sensitive repetition -->
   <rule  id="100009" level="13" frequency="8" timeframe="120">
     <if_matched_sid>100001</if_matched_sid>
-    <same_field>audit.directory.name</same_field>
+    <same_field>audit.file.name</same_field>
     <group>sbob,redis,sbob-sig-sensitive-file-access</group>
     <group>sbob,redis,sbob-signature,file-access,sustained</group>
     <options>no_full_log</options>
-    <description>SBoB sustained signature: repeated sensitive-file access $(audit.directory.name) on redis (8 in 120s) — sustained exfil pattern (sensitive-file-access policy, TDS 7.4)</description>
+    <description>SBoB sustained signature: repeated sensitive-file access $(audit.file.name) on redis (8 in 120s) — sustained exfil pattern (sensitive-file-access policy, TDS 7.4)</description>
   </rule>
 
   <!-- k8s projected SA volume; chain with kubernetes-api-access alerts for credential misuse (TDS 7.4) -->
   <rule  id="100002" level="12">
     <if_sid>100021</if_sid>
-    <field name="audit.directory.name" type="pcre2">^"/var/run/secrets/kubernetes\.io/serviceaccount/(?:token|ca\.crt|namespace)"$</field>
+    <field name="audit.file.name" type="pcre2">^/var/run/secrets/kubernetes\.io/serviceaccount/(?:token|ca\.crt|namespace)$</field>
     <group>sbob,redis,sbob-sig-sa-token-access</group>
     <group>sbob,redis,sbob-signature,credential-access</group>
     <mitre><id>T1552.001</id></mitre>
     <options>no_full_log</options>
-    <description>SBoB signature: service-account token material $(audit.directory.name) read (service-account-token-access policy, TDS 7.4)</description>
+    <description>SBoB signature: service-account token material $(audit.file.name) read (service-account-token-access policy, TDS 7.4)</description>
   </rule>
 
   <!-- evaluates the k8s API server audit log (wazuh/manager/sbob/k8s-api-audit.md ingestion path; TDS 4.4) through the shipped json decoder. The node-side connect overlay (0,3) is NOT emitted on wazuh 4.14: srcip is a STATIC field, so a PCRE2 CIDR condition on it fails analysisd (list lookups on static fields ARE allowed — see the egress drift rule) -->
