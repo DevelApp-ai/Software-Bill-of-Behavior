@@ -58,7 +58,7 @@
     <description>SBoB sustained drift: repeated undeclared file opens on redis (8 in 120s)</description>
   </rule>
 
-  <!-- KEY-scoped like the exec base (issue #50 option 1): the joined production event decodes audit.type=SYSCALL (the SOCKADDR record co-decodes saddr= hex into the STATIC srcip of the same event), so a route-based base (type=SOCKADDR) never matches the production shape; key-scoping also lets multiple egress-bearing bundles coexist on one manager without cross-bundle rule shadowing -->
+  <!-- KEY-scoped like the exec base (issue #50 option 1): the joined production event decodes audit.type=SYSCALL, so a route-based base (type=SOCKADDR) never matches the production shape; the SOCKADDR record is not decoded by the shipped family in the joined event — the bundle's sbob-&lt;name&gt;-saddr child decoder extracts the saddr= hex into the STATIC srcip of the same event; key-scoping also lets multiple egress-bearing bundles coexist on one manager without cross-bundle rule shadowing -->
   <rule  id="100030" level="0">
     <if_group>audit</if_group>
     <field name="audit.key" type="pcre2">^sbob-connect(?:-redis)?$</field>
@@ -66,7 +66,7 @@
     <description>SBoB base: outbound connect event on sbob scope (egress redis)</description>
   </rule>
 
-  <!-- CDB on the STATIC srcip field (PCRE2 conditions on static fields are rejected by analysisd; list lookups on static fields ARE allowed). The list keys are the saddr hex spellings (both padded + truncated) of the declared ip:port peers.  -->
+  <!-- CDB on the STATIC srcip field (PCRE2 conditions on static fields are rejected by analysisd; list lookups on static fields ARE allowed). In the joined production shape the srcip is decoded by the bundle's sbob-&lt;name&gt;-saddr child decoder (the shipped family skips a non-leading SOCKADDR record). The list keys are the saddr hex spellings (both padded + truncated) of the declared ip:port peers.  -->
   <rule  id="100031" level="9">
     <if_sid>100030</if_sid>
     <list field="srcip" lookup="not_match_key">etc/lists/sbob/redis/egress_saddrs</list>
