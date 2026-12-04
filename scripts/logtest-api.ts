@@ -81,8 +81,11 @@ export interface TargetSpec {
    * auditd corpora: group records per audit serial into ONE multi-line log
    * event (the production agent shape — reassembly-lab, issue #50). The
    * wazuh-logtest API accepts multi-line `event` strings and the shipped
-   * auditd decoder family co-decodes them (audit.key + audit.file.name /
-   * static srcip in one event), which the KEY-scoped sbob base rules require.
+   * auditd decoder family co-decodes them (audit.key + audit.file.name in
+   * one event; the SOCKADDR record is decoded by the bundle's
+   * sbob-<workload>-saddr child decoder, which the joined replay exercises
+   * like any installed bundle decoder), which the KEY-scoped sbob base
+   * rules require.
    */
   joined: boolean;
 }

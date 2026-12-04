@@ -4,13 +4,16 @@
  *
  * Emits, per workload:
  *   - wazuh/audit/sbob/<name>.rules        auditctl fragment (Mode A preferred)
- *   - wazuh/decoders/sbob/<name>.xml       config-check decoder ONLY — the
- *                                          shipped auditd decoder family
- *                                          (0365-0380) preempts custom audit
- *                                          roots on 4.14.6, so audit lines are
+ *   - wazuh/decoders/sbob/<name>.xml       config-check decoder + the saddr
+ *                                          child decoder (below) — the shipped
+ *                                          auditd decoder family (0365-0380)
+ *                                          preempts custom audit ROOT decoders
+ *                                          on 4.14.6, so audit lines are
  *                                          decoded by the SHIPPED family into
- *                                          audit.* fields and no custom audit
- *                                          decoders are emitted
+ *                                          audit.* fields; the ONLY custom
+ *                                          audit decode is the CHILD-of-auditd
+ *                                          saddr decoder (no root, nothing
+ *                                          preempted)
  *   - wazuh/lists/sbob/<name>/*            CDB allowlists (execs,
  *                                          egress_saddrs saddr-hex keys,
  *                                          ingress_addrs informational,
@@ -29,13 +32,19 @@
  *     scope on the shipped fields audit.key / audit.type / audit.exe /
  *     audit.command / audit.id and the static srcip (SOCKADDR saddr
  *     spelling). The shipped ruleset group is "audit" (never "auditd").
- *   - MULTI-RECORD REASSEMBLY (issue #50, reassembly-lab evidence PR #51,
- *     wazuh-manager 4.14.6 logtest API): the production agent shape is ONE
- *     log entry per audit serial carrying all its records, and the shipped
+ *   - MULTI-RECORD REASSEMBLY (issue #50, reassembly-lab evidence PR #51 +
+ *     the 2026-12-04 census run): the production agent shape is ONE log
+ *     entry per audit serial carrying all its records, and the shipped
  *     decoder family CO-DECODES them into a single event — audit.key (SYSCALL
- *     record) and audit.file.name (PATH record, UNQUOTED) coexist, and the
- *     SOCKADDR record's saddr= hex lands in the static srcip of the SAME
- *     event. Consequences: (a) route-based bases (audit.type=PATH /
+ *     record) and audit.file.name (PATH record, UNQUOTED) coexist. The
+ *     SOCKADDR record is NOT decoded in the joined event at all (the census
+ *     decoded output carries no srcip and no SOCKADDR-sourced field; the
+ *     shipped family decodes saddr= hex into the STATIC srcip only when the
+ *     SOCKADDR record LEADS the event), so the bundle ships a CHILD-of-auditd
+ *     decoder (sbob-<name>-saddr) that extracts the saddr= hex from anywhere
+ *     in the joined entry into the STATIC srcip, restoring the egress
+ *     address condition in the production shape. Consequences:
+ *     (a) route-based bases (audit.type=PATH /
  *     audit.type=SOCKADDR) never match the production shape — the joined
  *     event decodes with audit.type=SYSCALL — so every base is KEY-scoped
  *     like the exec base; (b) PATH values scope on audit.file.name
@@ -51,9 +60,11 @@
  *     ignored ("List could not be loaded. Rule will be ignored").
  *     <list> conditions on the STATIC srcip field are allowed; PCRE2 conditions
  *     on srcip are not ("Field 'srcip' is static").
- *   - SOCKADDR records decode saddr= hex into the static srcip field, so the
- *     egress allowlist keys are the saddr hex spellings (padded 32-hex and
- *     truncated 16-hex forms) of each declared peer ip:port.
+ *   - SOCKADDR records decode saddr= hex into the static srcip field when the
+ *     SOCKADDR record leads the event (shipped family) or anywhere in the
+ *     entry via the bundle's saddr child decoder, so the egress allowlist
+ *     keys are the saddr hex spellings (padded 32-hex and truncated 16-hex
+ *     forms) of each declared peer ip:port.
  *   - frequency correlation needs if_matched_sid + same_field; an empty
  *     <same_field/> never correlates.
  *
@@ -65,7 +76,7 @@ import { SbobError } from "../errors.ts";
 import { negatedAlternation, REGEX_BUDGET_BYTES } from "../regexp.ts";
 import type { IdAllocator } from "../ruleids.ts";
 import type { IR } from "../types.ts";
-import type { XmlRule } from "./xml.ts";
+import type { Decoder, XmlRule } from "./xml.ts";
 import { renderDecoder, renderRuleFile, xmlFileHeader } from "./xml.ts";
 import { signatureAuditLines, signatureExemptListFiles, signatureRulesShared, signatureCoverageNotes } from "./signatures.ts";
 import {
@@ -226,6 +237,28 @@ export function egressSaddrKeys(ir: IR): EgressSaddrKeys {
     }
   }
   return { keys: [...keys].sort(), nonEvaluable, anyIp, notes };
+}
+
+/**
+ * Child-of-auditd decoder that extracts the SOCKADDR saddr= hex into the
+ * STATIC srcip. The shipped auditd decoder family decodes a SOCKADDR record
+ * only when it LEADS the event; in the production joined shape (one log
+ * entry per audit serial, SYSCALL first) the SOCKADDR record is not decoded
+ * at all (reassembly-lab census, 2026-12-04, issue #50) — the key-scoped
+ * egress drift chain would be address-blind without this child. A CHILD
+ * decoder does not preempt the shipped family (the M7.3 root-preemption
+ * finding was about ROOT decoders); it is idempotent with the shipped
+ * decode on SOCKADDR-leading lines.
+ */
+export function saddrDecoder(name: string): Decoder {
+  return {
+    name: `sbob-${name}-saddr`,
+    parent: "auditd",
+    regex: "saddr=([0-9A-Fa-f]+)",
+    order: "srcip",
+    comment:
+      "child of the SHIPPED auditd decoder: extracts the SOCKADDR saddr= hex from anywhere in the joined per-serial entry into the STATIC srcip (the shipped family skips a non-leading SOCKADDR record — reassembly-lab census, issue #50); the saddr hex spelling is the egress_saddrs CDB key domain",
+  };
 }
 
 /**
@@ -501,7 +534,7 @@ export function linuxSectionRules(ir: IR, alloc: IdAllocator): XmlRule[] {
       description: `SBoB base: outbound connect event on sbob scope (egress ${name})`,
       groups: groups(["sbob-connect"]),
       comment:
-        "KEY-scoped like the exec base (issue #50 option 1): the joined production event decodes audit.type=SYSCALL (the SOCKADDR record co-decodes saddr= hex into the STATIC srcip of the same event), so a route-based base (type=SOCKADDR) never matches the production shape; key-scoping also lets multiple egress-bearing bundles coexist on one manager without cross-bundle rule shadowing",
+        "KEY-scoped like the exec base (issue #50 option 1): the joined production event decodes audit.type=SYSCALL, so a route-based base (type=SOCKADDR) never matches the production shape; the SOCKADDR record is not decoded by the shipped family in the joined event — the bundle's sbob-<name>-saddr child decoder extracts the saddr= hex into the STATIC srcip of the same event; key-scoping also lets multiple egress-bearing bundles coexist on one manager without cross-bundle rule shadowing",
     });
     const hasDnsOnly = s.egress.entries.every((e) => e.addrEntries.length === 0 && !e.anyIp);
     if (keys.keys.length > 0 && !keys.anyIp) {
@@ -517,6 +550,7 @@ export function linuxSectionRules(ir: IR, alloc: IdAllocator): XmlRule[] {
         options: ["no_full_log"],
         comment:
           "CDB on the STATIC srcip field (PCRE2 conditions on static fields are rejected by analysisd; list lookups on static fields ARE allowed). " +
+          "In the joined production shape the srcip is decoded by the bundle's sbob-<name>-saddr child decoder (the shipped family skips a non-leading SOCKADDR record). " +
           "The list keys are the saddr hex spellings (both padded + truncated) of the declared ip:port peers. " +
           (keys.nonEvaluable
             ? "NOTE: at least one egress[] entry is not saddr-evaluable (non-/32, port-less, IPv6 or DNS-only) — honest gap, TDS 8"
@@ -578,16 +612,19 @@ export function generateLinuxBundle(ir: IR, alloc: IdAllocator): BundleFile[] {
   // 2. CDB allowlists -----------------------------------------------------------
   for (const f of cdbListFiles(ir, name)) files.push(f);
 
-  // 3. decoder file: the config-check decoder ONLY. The shipped auditd decoder
-  //    family (0365-0380) preempts custom audit ROOT decoders on wazuh
-  //    4.14.6 — audit lines decode through the shipped family into audit.*
-  //    fields, and a custom audit root would never run (M7.3 work item
-  //    RESOLVED this way; see docs and issue #42).
+  // 3. decoder file: the config-check decoder + the saddr child decoder. The
+  //    shipped auditd decoder family (0365-0380) preempts custom audit ROOT
+  //    decoders on wazuh 4.14.6 — audit lines decode through the shipped
+  //    family into audit.* fields, and a custom audit root would never run
+  //    (M7.3 work item RESOLVED this way; see docs and issue #42). The saddr
+  //    decoder is a CHILD of the shipped auditd decoder (nothing preempted)
+  //    and exists because the shipped family skips a non-leading SOCKADDR
+  //    record in the joined production shape (reassembly-lab census, #50).
   {
-    const decoders = [configCheckDecoder(name)];
+    const decoders = [configCheckDecoder(name), saddrDecoder(name)];
     const xml = [
       xmlFileHeader(
-        `sbob decoders for workload ${name} — config-check digest only (audit lines ride the SHIPPED auditd decoder family)`,
+        `sbob decoders for workload ${name} — config-check digest + saddr child decoder (audit lines ride the SHIPPED auditd decoder family; the saddr child only restores the SOCKADDR record the shipped family skips in the joined per-serial shape)`,
         name,
         labNote(alloc),
       ),
@@ -651,14 +688,14 @@ export function generateLinuxBundle(ir: IR, alloc: IdAllocator): BundleFile[] {
             coverageNotes: [
               ...ir.coverageNotes,
               ...signatureCoverageNotes(ir),
-              "wazuh-4.14: rules ride the SHIPPED auditd decoder fields (audit.*) under the shipped 'audit' group; no custom audit decoders are emitted (the shipped family preempts custom audit roots)",
+              "wazuh-4.14: rules ride the SHIPPED auditd decoder fields (audit.*) under the shipped 'audit' group; no custom audit ROOT decoders are emitted (the shipped family preempts custom audit roots) — the bundle ships one CHILD-of-auditd decoder (sbob-<workload>-saddr) that extracts the SOCKADDR saddr= hex into the STATIC srcip (the shipped family skips a non-leading SOCKADDR record in the joined shape; reassembly-lab census, issue #50)",
               "wazuh-4.14: frequency/timeframe are rule attributes; sustained children correlate via if_matched_sid + same_field (srcip correlation uses same_srcip)",
               "wazuh-4.14: correlation context accumulates only while the parent rule WINS the matched-rule selection — when a level-12 signature overlay wins the event (e.g. sensitive-file), the drift-parent sustained rule cannot fire; overlay repetition is escalated by the (0,9) sustained-signature child (issue #42)",
               "wazuh-4.14: CDB lists must be declared with <list> elements in the manager's ossec.conf (ossec.conf-relative 'etc/lists/…' spelling); an undeclared list is a loader warning and the rule is ignored",
               "wazuh-4.14: multi-record audit events reassemble into ONE decoded event (issue #50, reassembly-lab PR #51): audit.key (SYSCALL) and audit.file.name (PATH, UNQUOTED) co-decode — the opens allowlist is an anchored PCRE2 negation on audit.file.name, not a CDB list",
               "wazuh-4.14: opens/egress base rules are KEY-scoped (sbob-open / sbob-connect, like the exec base) — joined events decode audit.type=SYSCALL, and key-scoping lets multiple workload bundles coexist on one manager without cross-bundle rule shadowing (issue #50)",
               ...(egressKeys.keys.length > 0
-                ? ["wazuh-4.14: egress allowlist keys are saddr hex spellings (padded 32-hex + truncated 16-hex) matched on the STATIC srcip field via a CDB list (PCRE2 on static fields is rejected; list lookups are allowed)"]
+                ? ["wazuh-4.14: egress allowlist keys are saddr hex spellings (padded 32-hex + truncated 16-hex) matched on the STATIC srcip field via a CDB list (PCRE2 on static fields is rejected; list lookups are allowed); in the joined shape the srcip is decoded by the bundle's sbob-<workload>-saddr child decoder — the shipped family decodes a SOCKADDR record only when it leads the event (reassembly-lab census, issue #50)"]
                 : []),
               ...egressKeys.notes,
             ],

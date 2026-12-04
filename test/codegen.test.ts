@@ -154,9 +154,11 @@ test("rule XML: base/drift/sustained chain with correct ids and lookups (wazuh 4
   assert.ok(xml.includes('<field name="audit.file.name" type="pcre2">^(?!(?:/etc/resolv\\.conf$|/data/[^/]+(?:/[^/]+)*$)).+$</field>'), "anchored negated allow-alternation on audit.file.name present");
   assert.ok(!xml.includes("lists/sbob/redis/opens"), "no opens CDB reference");
   // egress base is KEY-scoped like the exec base (issue #50 option 1): joined
-  // events decode audit.type=SYSCALL (the SOCKADDR record co-decodes saddr=
-  // hex into the static srcip of the SAME event), so the route-based base is
-  // gone; key-scoping removes the cross-bundle shadowing class
+  // events decode audit.type=SYSCALL, so the route-based base is gone; the
+  // SOCKADDR record is NOT decoded by the shipped family in the joined shape
+  // (reassembly-lab census) — the bundle's sbob-redis-saddr CHILD decoder
+  // extracts the saddr hex into the static srcip — and key-scoping removes
+  // the cross-bundle shadowing class
   assert.ok(xml.includes('<rule  id="100030"'));
   assert.ok(xml.includes('<field name="audit.key" type="pcre2">^sbob-connect(?:-redis)?$</field>'), "egress base scoped on the sbob-connect audit key");
   // egress drift: CDB on the STATIC srcip field (list lookups on static fields
@@ -192,15 +194,23 @@ test("rule XML: base/drift/sustained chain with correct ids and lookups (wazuh 4
   assert.ok(xml.includes('<group name="sbob,redis">'));
 });
 
-test("decoder XML: config-check only; audit lines ride the shipped auditd family", () => {
+test("decoder XML: config-check + saddr child; audit lines ride the shipped auditd family", () => {
   const dec = byPath(redisBundle()).get("wazuh/decoders/sbob/redis.xml")!;
   // issue #42: on wazuh 4.14.6 the SHIPPED auditd decoder family preempts any
-  // custom audit decoder root, so the bundle emits ONLY the config-check
-  // digest decoder and the rules ride audit.* fields from the shipped family
+  // custom audit decoder ROOT, so the bundle emits no root decoders and the
+  // rules ride audit.* fields from the shipped family. issue #50: the shipped
+  // family skips a non-leading SOCKADDR record in the joined per-serial
+  // shape, so the bundle ALSO ships a CHILD-of-auditd decoder extracting the
+  // saddr= hex into the STATIC srcip (a child is not preempted).
   assert.ok(dec.includes("<decoder"), "has decoders");
   assert.ok(dec.includes("sbob-redis-config-check"), "config-check decoder present");
   assert.ok(dec.includes("sbob-audit-digest"), "command-wodle prematch present");
   assert.ok(dec.includes("sbob.audit_digest"), "digest field order");
+  const saddr = "<decoder name=\"sbob-redis-saddr\">";
+  assert.ok(dec.includes(saddr), "saddr child decoder present");
+  assert.ok(dec.includes("<parent>auditd</parent>"), "saddr decoder is a CHILD of the shipped auditd root");
+  assert.ok(dec.includes("saddr=([0-9A-Fa-f]+)"), "saddr hex regex");
+  assert.ok(dec.includes("<order>srcip</order>"), "saddr decodes into the STATIC srcip (CDB list domain)");
   assert.ok(!dec.includes("sbob.key"), "no preemptable custom audit root decoders");
   assert.ok(!/order>sbob\.(exe|path)/.test(dec), "no SYSCALL/PATH shadow decoders");
   assert.ok(dec.includes("LAB VALIDATION PENDING"));

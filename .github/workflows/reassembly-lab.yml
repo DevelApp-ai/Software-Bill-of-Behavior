@@ -32,6 +32,12 @@ name: SBoB reassembly lab (audit multi-record event coexistence, issue #50)
 #           so this census round ALSO dumps the shipped audit-family decoder
 #           definitions that mention SOCKADDR/saddr and the full logtest
 #           responses of both egress shapes into the verdict comment.
+#           Bundle-decoder round (after the shipped-family measurements): the
+#           issue-#50 fix ships a CHILD-of-auditd decoder extracting saddr=
+#           hex into the STATIC srcip; the lane installs one
+#           (sbob-reassembly-saddr) and re-probes the same events — the
+#           EGRESS-RESTORED / EGRESS-STILL-BLIND verdict says whether a child
+#           decoder runs for non-leading records on 4.14.6.
 #
 # Verdicts (lane is GREEN in both cases — this is a measurement, not a gate):
 #   REASSEMBLY-SUPPORTED   joined event fires 999981; single lines do not
@@ -265,6 +271,74 @@ jobs:
             echo "VERDICT: REASSEMBLY-SUPPORTED (egress) — the SOCKADDR record's saddr= hex co-decodes into the STATIC srcip of the same joined event that carries audit.key, so the key-scoped egress base + srcip CDB drift chain works in the production shape (issue #50)." | tee -a verdict.txt
           else
             echo "VERDICT: NO-REASSEMBLY (egress) — the joined event does NOT carry the SOCKADDR srcip alongside audit.key; a key-scoped egress base would be production-blind. Investigate before relying on key-scoped egress rules (issue #50). The srcip-only probes (999977) and the field census above say which shapes decode srcip at all." | tee -a verdict.txt
+          fi
+
+      - name: Bundle saddr decoder probe (does a CHILD-of-auditd decoder restore the joined egress srcip?)
+        if: always()
+        run: |
+          set -o pipefail
+          # the 2026-12-04 census: the shipped auditd family decodes a SOCKADDR
+          # record only when it LEADS the event — the joined per-serial shape
+          # carries NO srcip and no SOCKADDR-sourced field. The issue-#50 fix
+          # ships a CHILD-of-auditd decoder (sbob-<workload>-saddr) extracting
+          # the saddr= hex anywhere in the entry into the STATIC srcip. This
+          # round measures whether a child decoder actually runs on 4.14.6
+          # (custom audit ROOT decoders are preempted — the #42 cgroup finding
+          # was about siblings; a CHILD is a different mechanism).
+          cat > sbob_reassembly_saddr.xml <<'XML'
+          <decoder name="sbob-reassembly-saddr">
+            <parent>auditd</parent>
+            <regex>saddr=([0-9A-Fa-f]+)</regex>
+            <order>srcip</order>
+          </decoder>
+          XML
+          docker cp sbob_reassembly_saddr.xml "$WAZUH_CONTAINER:/var/ossec/etc/decoders/sbob_reassembly_saddr.xml"
+          docker exec "$WAZUH_CONTAINER" sh -c 'chown wazuh:wazuh /var/ossec/etc/decoders/sbob_reassembly_saddr.xml'
+          docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control restart || echo "restart rc=$? (probe below is the gate)"
+          code=000
+          for i in $(seq 1 60); do
+            code=$(curl -sk -o /dev/null -w '%{http_code}' "$WAZUH_API" || true)
+            if [ "$code" != "000" ] && [ -n "$code" ]; then break; fi
+            sleep 5
+          done
+          [ "$code" = "000" ] && { echo "FAIL: API did not return after decoder install"; exit 1; }
+          docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control status 2>/dev/null | grep -q "analysisd.*running" \
+            || { echo "FAIL: analysisd not running after decoder install — decoder rejected"; docker exec "$WAZUH_CONTAINER" sh -c 'tail -30 /var/ossec/logs/ossec.log'; exit 1; }
+
+          TOKEN=$(curl -sk -u "$WAZUH_API_USER:$WAZUH_API_PASS" -X POST "$WAZUH_API/security/user/authenticate?raw=true")
+          if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ] || echo "$TOKEN" | grep -q '^{'; then
+            echo "FAIL: API login failed: $TOKEN"; exit 1
+          fi
+          replay() {
+            jq -n --rawfile e "$1" '{event: $e, log_format: "log", location: "/var/log/audit/audit.log"}' > body.json
+            curl -sk -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+              -X PUT "$WAZUH_API/logtest" -d @body.json
+          }
+          fired() {
+            echo "$1" | jq -e --arg id "$2" '(.data.output.rule.id // .data.rule.id // .alert.rule.id // empty | tostring) == $id' >/dev/null
+          }
+          JE2=$(replay joined-egress-event.txt)              || { echo "FAIL: joined egress replay (decoder round) transport error"; echo "$JE2"; exit 1; }
+          XE2=$(replay joined-egress-unrelated-event.txt)     || { echo "FAIL: joined egress (unrelated key) replay (decoder round) transport error"; echo "$XE2"; exit 1; }
+          PE2=$(replay sockaddr-line.txt)                     || { echo "FAIL: bare sockaddr replay (decoder round) transport error"; echo "$PE2"; exit 1; }
+          restore_join=$(fired "$JE2" 999979 && echo yes || echo no)
+          restore_unrelated=$(fired "$XE2" 999977 && echo yes || echo no)
+          restore_sockaddr=$(fired "$PE2" 999977 && echo yes || echo no)
+          {
+            echo ""
+            echo "--- bundle saddr child decoder installed (sbob-reassembly-saddr, parent auditd) ---"
+            echo "probe    999979 (key+srcip) on joined egress event:        $restore_join"
+            echo "probe    999977 (srcip-only) on joined egress, other key: $restore_unrelated (isolated: no key-scoped rule can fire)"
+            echo "probe    999977 (srcip-only) on bare SOCKADDR line:       $restore_sockaddr"
+            echo "census   joined egress event (probe key) with the decoder — full logtest response:"
+            echo "$JE2" | head -c 2500
+            echo ""
+            echo "census   joined egress event (unrelated key) with the decoder — full logtest response:"
+            echo "$XE2" | head -c 2500
+          } | tee -a probe-results.txt
+          if [ "$restore_join" = yes ] || [ "$restore_unrelated" = yes ]; then
+            echo "VERDICT: EGRESS-RESTORED (bundle saddr child decoder) — the CHILD-of-auditd decoder extracts the SOCKADDR saddr= hex into the STATIC srcip of the joined per-serial event, so the key-scoped egress base + srcip CDB drift chain is viable in the production shape (issue #50 fix as shipped in the bundle)." | tee -a verdict.txt
+          else
+            echo "VERDICT: EGRESS-STILL-BLIND (bundle saddr child decoder did NOT restore the joined srcip) — a child decoder does not run for non-leading records on 4.14.6 either; the egress drift chain needs a different production design (issue #50)." | tee -a verdict.txt
           fi
 
       - name: Post the verdict to the PR
