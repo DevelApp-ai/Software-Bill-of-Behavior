@@ -113,17 +113,17 @@ jobs:
               -X PUT "$WAZUH_API/logtest" -d @body.json
           }
           fired() { # $1 = response JSON, $2 = rule id -> exit 0 if the rule fired
-            echo "$1" | jq -e --arg id "$2" '.alert and (.alert.rule.id | tostring) == $id' >/dev/null
+            echo "$1" | jq -e --arg id "$2" '(.data.rule.id // .alert.rule.id // empty | tostring) == $id' >/dev/null
           }
           J=$(replay joined-event.txt)     || { echo "FAIL: joined replay transport error"; echo "$J"; exit 1; }
           S=$(replay syscall-line.txt)     || { echo "FAIL: syscall replay transport error"; echo "$S"; exit 1; }
           P=$(replay path-line.txt)        || { echo "FAIL: path replay transport error"; echo "$P"; exit 1; }
           echo "--- joined event response (alert + decoded output) ---"
-          echo "$J" | jq '{alert: .alert, output: (.output // null)}' | head -c 4000
+          echo "$J" | jq '{data: .data}' | head -c 4000
           echo "--- bare SYSCALL line response ---"
-          echo "$S" | jq '{alert: .alert}' | head -c 1000
+          echo "$S" | jq '{data: .data}' | head -c 1000
           echo "--- bare PATH line response ---"
-          echo "$P" | jq '{alert: .alert}' | head -c 1000
+          echo "$P" | jq '{data: .data}' | head -c 1000
 
           ctrl_sys=$(fired "$S" 999982 && echo yes || echo no)
           ctrl_join=$(fired "$J" 999982 && echo yes || echo no)
