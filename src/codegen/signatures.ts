@@ -22,9 +22,11 @@
  *
  * Indirect egress (K8S_SERVICE_CIDR overlay): DELETED on 4.14. analysisd
  * rejects PCRE2 conditions on the STATIC srcip field ("Field 'srcip' is
- * static") while <list> lookups on static fields ARE allowed (that is how
- * the egress drift rule works). The manager-side k8s audit-log JSON rule
- * (6,4) carries the kubernetes-api-access policy instead
+ * static") while <list> lookups on static fields ARE allowed — moot for
+ * egress since the Base-only redesign (issue #50): the joined event decodes
+ * no srcip at all, so the egress drift rule that used a srcip CDB list is
+ * removed. The manager-side k8s audit-log JSON rule (6,4) carries the
+ * kubernetes-api-access policy instead
  * (signatureCoverageNotes documents the constraint).
  *
  * ID layout (TDS 6.1 M4 amendment + sctp-socket amendment): audit-keyed
@@ -402,8 +404,8 @@ export function signatureRulesK8s(ir: IR, alloc: IdAllocator, lifecycleRuleId: n
       comment:
         "evaluates the k8s API server audit log (wazuh/manager/sbob/k8s-api-audit.md ingestion path; TDS 4.4) " +
         "through the shipped json decoder. The node-side connect overlay (0,3) is NOT emitted on wazuh 4.14: srcip is a " +
-        "STATIC field, so a PCRE2 CIDR condition on it fails analysisd (list lookups on static fields ARE allowed — " +
-        "see the egress drift rule)",
+        "STATIC field, so a PCRE2 CIDR condition on it fails analysisd (list lookups on static fields ARE allowed, " +
+        "but moot since the Base-only redesign removed the egress drift rule — the joined event decodes no srcip at all, issue #50)",
     });
   }
 
@@ -447,7 +449,7 @@ export function signatureCoverageNotes(ir: IR): string[] {
   notes.push(
     "signatures: audit keys are node-scoped (Mode B, attribution-weak) — declare processAllowed for container runtimes and node daemons (kubelet, containerd) to suppress expected noise",
     "signatures: sctp-socket (6,5) is the module-load signature's already-loaded companion — socket(AF_INET[6], *, IPPROTO_SCTP) fires in BOTH sctp module states, where module-load is silent once the module is already loaded; detection-only, never seccomp-blocked (socket is universal)",
-    "signatures: the kubernetes-api-access node-side connect overlay (0,3) is not emitted on wazuh 4.14 — srcip is a static field and analysisd rejects PCRE2 conditions on static fields (CDB <list> on static fields IS allowed; that is how the egress drift rule works). The policy is carried by the manager-side k8s audit-log rule (6,4)",
+    "signatures: the kubernetes-api-access node-side connect overlay (0,3) is not emitted on wazuh 4.14 — srcip is a static field and analysisd rejects PCRE2 conditions on static fields (CDB <list> on static fields IS allowed, but moot since the Base-only redesign removed the egress drift rule: the joined event decodes no srcip at all, issue #50). The policy is carried by the manager-side k8s audit-log rule (6,4)",
     "signatures: sensitive-file overlay repetition escalates via the (0,9) sustained-signature child; the SA-token overlay (0,2) has no dedicated sustained child on the band — triage uses firedtimes (issue #42)",
   );
   return notes;
