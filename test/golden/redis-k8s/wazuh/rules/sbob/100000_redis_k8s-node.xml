@@ -196,7 +196,7 @@
     <description>SBoB signature: service-account token material $(audit.file.name) read (service-account-token-access policy, TDS 7.4)</description>
   </rule>
 
-  <!-- evaluates the k8s API server audit log (wazuh/manager/sbob/k8s-api-audit.md ingestion path; TDS 4.4) through the shipped json decoder. The node-side connect overlay (0,3) is NOT emitted on wazuh 4.14: srcip is a STATIC field, so a PCRE2 CIDR condition on it fails analysisd (list lookups on static fields ARE allowed — see the egress drift rule) -->
+  <!-- evaluates the k8s API server audit log (wazuh/manager/sbob/k8s-api-audit.md ingestion path; TDS 4.4) through the shipped json decoder. The node-side connect overlay (0,3) is NOT emitted on wazuh 4.14: srcip is a STATIC field, so a PCRE2 CIDR condition on it fails analysisd (list lookups on static fields ARE allowed, but moot since the Base-only redesign removed the egress drift rule — the joined event decodes no srcip at all, issue #50) -->
   <rule  id="100064" level="12">
     <field name="object.user.username" type="pcre2">^system:serviceaccount:cache-tier:redis$</field>
     <field name="object.objectRef.resource" type="pcre2">^(?:secrets|configmaps)$</field>
