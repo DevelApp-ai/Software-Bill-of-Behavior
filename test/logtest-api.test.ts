@@ -35,21 +35,21 @@ import {
 
 test("php target maps the PHP2Shell drift and sustained rule bands", () => {
   const php = TARGETS["php"]!;
-  assert.deepEqual(php.driftIds, ["100111", "100121", "100131", "100163"]);
-  assert.deepEqual(php.sustainedIds, ["100112", "100122", "100132", "100109"], "overlay-sustained child included (winner-context finding, issue #42)");
+  assert.deepEqual(php.driftIds, ["100111", "100121", "100130", "100163"]);
+  assert.deepEqual(php.sustainedIds, ["100112", "100122", "100109"], "overlay-sustained child included (winner-context finding, issue #42)");
   assert.equal(php.benign, "test/corpus/php-benign.audit");
   assert.equal(php.drift, "test/corpus/php-drift.audit");
-  assert.deepEqual(php.attributionInfoIds, []);
+  assert.deepEqual(php.benignAllowedIds, ["100130"], "event-level egress base allowed on benign (Base-only, issue #50)");
 });
 
 test("redis targets match the logtest-corpus.sh harness ids", () => {
   const linux = TARGETS["linux"]!;
   // 100001 not 100021: the sensitive-file overlay outshadows the opens drift
   // parent in the display (the drift open is /etc/shadow) — proven on 4.14.6
-  assert.deepEqual(linux.driftIds, ["100011", "100001", "100031", "100060", "100062"]);
+  assert.deepEqual(linux.driftIds, ["100011", "100001", "100030", "100060", "100062"]);
   const k8s = TARGETS["k8s"]!;
   assert.deepEqual(k8s.driftIds, linux.driftIds);
-  assert.deepEqual(k8s.attributionInfoIds, ["100070", "100071", "100073", "100074"], "attribution info rules are exempt on benign");
+  assert.deepEqual(k8s.benignAllowedIds, ["100070", "100071", "100073", "100074", "100030"], "attribution info + event-level egress base are allowed on benign");
   const win = TARGETS["windows"]!;
   assert.deepEqual(win.driftIds, ["100016", "100006", "100026", "100036", "100007"]);
   assert.deepEqual(win.sustainedIds, ["100017", "100027", "100037"], "windows sustained children proven via json log_format sessions");
@@ -132,8 +132,8 @@ test("extractRuleId reads the id from the phase-3 text output", () => {
 
 test("extractRuleId reads structured rule ids (numbers and strings)", () => {
   assert.equal(extractRuleId(JSON_RESPONSE), "100121");
-  const alertObjectShape = { data: { alert: { rule: { id: "100132", level: 12 } } } };
-  assert.equal(extractRuleId(alertObjectShape), "100132");
+  const alertObjectShape = { data: { alert: { rule: { id: "100122", level: 12 } } } };
+  assert.equal(extractRuleId(alertObjectShape), "100122");
   assert.equal(extractRuleId(BASE_RESPONSE), "100110");
 });
 

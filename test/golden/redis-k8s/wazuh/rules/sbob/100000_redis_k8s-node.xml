@@ -58,30 +58,12 @@
     <description>SBoB sustained drift: repeated undeclared file opens on redis (8 in 120s)</description>
   </rule>
 
-  <!-- KEY-scoped like the exec base (issue #50 option 1): the joined production event decodes audit.type=SYSCALL, so a route-based base (type=SOCKADDR) never matches the production shape; the SOCKADDR record is not decoded by the shipped family in the joined event — the bundle's sbob-&lt;name&gt;-saddr child decoder extracts the saddr= hex into the STATIC srcip of the same event; key-scoping also lets multiple egress-bearing bundles coexist on one manager without cross-bundle rule shadowing -->
-  <rule  id="100030" level="0">
+  <!-- EVENT-LEVEL DETECTION (Base-only, issue #50): the joined production event decodes audit.type=SYSCALL and NO SOCKADDR-sourced field (reassembly-lab census 2026-12-04), so no peer-address condition can be emitted on 4.14.6 — this base alerts on every sbob-connect event of the workload, declared or not; declared-peer filtering is a wazuh-version follow-up (issue #50). KEY-scoped like the exec base (option 1): joined events decode audit.type=SYSCALL so a route-based base (type=SOCKADDR) never matches, and key-scoping lets multiple egress-bearing bundles coexist on one manager without cross-bundle rule shadowing -->
+  <rule  id="100030" level="3">
     <if_group>audit</if_group>
     <field name="audit.key" type="pcre2">^sbob-connect(?:-redis)?$</field>
     <group>sbob,redis,sbob-connect</group>
-    <description>SBoB base: outbound connect event on sbob scope (egress redis)</description>
-  </rule>
-
-  <!-- CDB on the STATIC srcip field (PCRE2 conditions on static fields are rejected by analysisd; list lookups on static fields ARE allowed). In the joined production shape the srcip is decoded by the bundle's sbob-&lt;name&gt;-saddr child decoder (the shipped family skips a non-leading SOCKADDR record). The list keys are the saddr hex spellings (both padded + truncated) of the declared ip:port peers.  -->
-  <rule  id="100031" level="9">
-    <if_sid>100030</if_sid>
-    <list field="srcip" lookup="not_match_key">etc/lists/sbob/redis/egress_saddrs</list>
-    <group>sbob,redis,sbob-drift,egress-traffic</group>
-    <mitre><id>T1071</id></mitre>
-    <options>no_full_log</options>
-    <description>SBoB drift: connect to $(srcip) not declared in egress[] of redis SBoB v0.0.4</description>
-  </rule>
-
-  <!-- if_matched_sid + same_field correlation (an empty same_field never correlates on wazuh 4.14). Note: the correlation context only accumulates while this rule's PARENT wins the matched-rule selection — when a higher-level signature overlay (e.g. (0,1) sensitive-file, level 12) wins the event, repetition is escalated by the (0,9) sustained-signature child instead (issue #42) -->
-  <rule  id="100032" level="13" frequency="8" timeframe="120">
-    <if_matched_sid>100031</if_matched_sid>
-    <same_srcip />
-    <group>sbob,redis,sbob-drift,egress-traffic,sustained</group>
-    <description>SBoB sustained drift: repeated undeclared egress on redis (8 in 120s)</description>
+    <description>SBoB egress event: outbound connect on redis scope (egress redis) — peer address not evaluable on wazuh 4.14.6, event-level detection only (issue #50)</description>
   </rule>
 
   <rule  id="100043" level="3">
@@ -214,7 +196,7 @@
     <description>SBoB signature: service-account token material $(audit.file.name) read (service-account-token-access policy, TDS 7.4)</description>
   </rule>
 
-  <!-- evaluates the k8s API server audit log (wazuh/manager/sbob/k8s-api-audit.md ingestion path; TDS 4.4) through the shipped json decoder. The node-side connect overlay (0,3) is NOT emitted on wazuh 4.14: srcip is a STATIC field, so a PCRE2 CIDR condition on it fails analysisd (list lookups on static fields ARE allowed — see the egress drift rule) -->
+  <!-- evaluates the k8s API server audit log (wazuh/manager/sbob/k8s-api-audit.md ingestion path; TDS 4.4) through the shipped json decoder. The node-side connect overlay (0,3) is NOT emitted on wazuh 4.14: srcip is a STATIC field, so a PCRE2 CIDR condition on it fails analysisd (list lookups on static fields ARE allowed, but moot since the Base-only redesign removed the egress drift rule — the joined event decodes no srcip at all, issue #50) -->
   <rule  id="100064" level="12">
     <field name="object.user.username" type="pcre2">^system:serviceaccount:cache-tier:redis$</field>
     <field name="object.objectRef.resource" type="pcre2">^(?:secrets|configmaps)$</field>

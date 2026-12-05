@@ -11,8 +11,9 @@
 #                                   record sections (line-by-line subset,
 #                                   issue #50). The multi-record sections
 #                                   (100001/100021 opens incl. the level-12
-#                                   overlay, 100031 connect) plus their
-#                                   sustained children (100022/100032/100009)
+#                                   overlay, 100030 connect — the event-level
+#                                   egress base, Base-only issue #50) plus
+#                                   their sustained children (100022/100009)
 #                                   are proven by scripts/logtest-api.ts in
 #                                   the JOINED shape (see the SHAPE NOTE
 #                                   below and the winner-context note in
@@ -49,8 +50,9 @@
 #                                   php-fpm worker, CVE-2026-109618) and
 #                                   100163 (memfd sig) — the key-scoped,
 #                                   single-record sections; 100121 (open:
-#                                   webshell drop) + 100131 (connect:
-#                                   reverse shell/C2, CVE-2026-109619) and
+#                                   webshell drop) + 100130 (connect base:
+#                                   reverse shell/C2, CVE-2026-109619 —
+#                                   event-level, Base-only issue #50) and
 #                                   the sustained children are proven by
 #                                   scripts/logtest-api.ts in the JOINED
 #                                   shape (issue #50)
@@ -80,12 +82,14 @@
 # stdin LINE per logtest event, so multi-record audit events (SYSCALL + PATH /
 # SOCKADDR of one serial) CANNOT be expressed here — and the production agent
 # shape is the JOINED event, whose decode carries audit.key and
-# audit.file.name / static srcip together. The sbob base rules are KEY-scoped
-# (they must be: joined events decode audit.type=SYSCALL), so this surface
-# proves the key-scoped sections (execs + signatures + exec-sustained) and
-# the benign silence; the multi-record sections (opens/egress drift +
-# overlays + their sustained children) are proven by the API gate
-# (scripts/logtest-api.ts) which groups records per serial.
+# audit.file.name together (the joined event decodes NO SOCKADDR-sourced
+# srcip at all — egress is event-level Base-only, issue #50). The sbob base
+# rules are KEY-scoped (they must be: joined events decode
+# audit.type=SYSCALL), so this surface proves the key-scoped sections
+# (execs + signatures + exec-sustained) and the benign silence; the
+# multi-record sections (opens/egress base + overlays + their sustained
+# children) are proven by the API gate (scripts/logtest-api.ts) which
+# groups records per serial.
 #
 # Wazuh 4.14 logtest output spells matched rules as "\tid: 'NNNNNN'" on
 # stderr (older engines printed "Rule id: NNNNNN" — both are grepped).
@@ -108,9 +112,10 @@ case "$TARGET" in
     BENIGN="$CORPUS_DIR/redis-benign.audit"
     DRIFT="$CORPUS_DIR/redis-drift.audit"
     # line-by-line subset (issue #50): multi-record sections (opens 100001/
-    # 100021, egress 100031, sustained 100022/100032/100009) are proven by
-    # scripts/logtest-api.ts in the JOINED shape; this CLI surface proves the
-    # key-scoped sections: exec drift + module-load/ptrace signatures.
+    # 100021, egress base 100030 — event-level, Base-only — sustained
+    # 100022/100009) are proven by scripts/logtest-api.ts in the JOINED
+    # shape; this CLI surface proves the key-scoped sections: exec drift +
+    # module-load/ptrace signatures.
     DRIFT_IDS=(100011 100060 100062)
     SUSTAINED="$CORPUS_DIR/redis-sustained.audit"
     SUSTAINED_IDS=(100012)
@@ -136,9 +141,10 @@ case "$TARGET" in
     # sbobs/php-fpm.yaml (slot 1) and install it beside the redis bundle.
     BENIGN="$CORPUS_DIR/php-benign.audit"
     DRIFT="$CORPUS_DIR/php-drift.audit"
-    # line-by-line subset (issue #50): open 100121 / connect 100131 and the
-    # sustained 100122/100132/100109 children are proven by the API gate in
-    # the JOINED shape; this surface proves exec 100111 + memfd 100163.
+    # line-by-line subset (issue #50): open 100121 / connect base 100130
+    # (event-level, Base-only) and the sustained 100122/100109 children are
+    # proven by the API gate in the JOINED shape; this surface proves exec
+    # 100111 + memfd 100163.
     DRIFT_IDS=(100111 100163)
     SUSTAINED="$CORPUS_DIR/php-sustained.audit"
     SUSTAINED_IDS=(100112)

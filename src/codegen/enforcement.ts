@@ -40,8 +40,13 @@ export interface EnforceOptions {
 // ---------------------------------------------------------------------------
 
 /**
- * Agent-side active-response blocks: firewall-drop bound to egress drift
- * (and ingress escalation where present), process-kill bound to exec drift.
+ * Agent-side active-response blocks: firewall-drop bound to ingress drift
+ * where present, process-kill bound to exec drift. NO egress active
+ * response on wazuh 4.14.6 (Base-only, issue #50): the egress drift rule is
+ * gone (the joined event decodes no SOCKADDR-sourced srcip in any shape),
+ * and binding firewall-drop to the event-level egress BASE would fire on
+ * every declared connect too — egress enforcement is the NetworkPolicy
+ * plane (TDS 14.4).
  * Disabled by default: <disabled> is flipped to "no" ONLY for sections in
  * enforce state (TDS 14.6 — the alerting-clean window precedes enforcement).
  */
@@ -55,9 +60,11 @@ export function activeResponseConf(ir: IR, state: EnforceStateFile, alloc: IdAll
   if (ir.sections.execs !== undefined) {
     blocks.push({ section: "execs", command: `sbob-${name}-process-kill`, ruleId: alloc.linux("execs", "drift") });
   }
-  if (ir.sections.egress !== undefined) {
-    blocks.push({ section: "egress", command: "firewall-drop", ruleId: alloc.linux("egress", "drift") });
-  }
+  // egress: NO active response (Base-only, issue #50) — the drift rule the
+  // firewall-drop AR bound to is gone (the joined production event decodes
+  // no SOCKADDR-sourced srcip on 4.14.6, reassembly-lab census), and the
+  // event-level egress base fires on declared connects too; egress
+  // enforcement is the NetworkPolicy plane (TDS 14.4).
   if (ir.sections.ingress !== undefined) {
     blocks.push({ section: "ingress", command: "firewall-drop", ruleId: alloc.linux("ingress", "drift") });
   }

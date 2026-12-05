@@ -36,7 +36,6 @@ test("redis k8s-node bundle has the documented file structure", () => {
     "wazuh/audit/sbob/redis.rules",
     "wazuh/decoders/sbob/redis-k8s.xml",
     "wazuh/lists/sbob/k8s/podmap",
-    "wazuh/lists/sbob/redis/egress_saddrs",
     "wazuh/lists/sbob/redis/execs",
     "wazuh/lists/sbob/redis/ingress_addrs",
     "wazuh/manager/sbob/k8s-api-audit.md",
@@ -89,19 +88,20 @@ test("pod_uid field regex accepts hex UUIDs (dash spelling), rejects garbage", (
   assert.ok(!re.test("0f3c8ed9-9d6b-4a1c-b5f2-7c1e0a9d1234 "), "trailing space rejected");
 });
 
-test("decoder XML: config-check + saddr child; custom cgroup decoder roots are NOT emitted (preempted on 4.14.6)", () => {
+test("decoder XML: config-check only; custom cgroup decoder roots are NOT emitted (preempted on 4.14.6)", () => {
   const { files } = redisK8sBundle();
   const xml = byPath(files).get("wazuh/decoders/sbob/redis-k8s.xml")!;
   // issue #42: the SHIPPED auditd decoder family preempts any custom audit
   // decoder ROOT on wazuh 4.14.6, so emitting cgroup-attribution decoders
-  // would be dead XML; the bundle keeps only the config-check digest decoder
-  // plus (issue #50) the CHILD-of-auditd saddr decoder — the shipped family
-  // skips a non-leading SOCKADDR record in the joined per-serial shape
+  // would be dead XML; the bundle keeps only the config-check digest decoder.
+  // issue #50 Base-only: the CHILD-of-auditd saddr decoder the #52 iteration
+  // shipped was proven inert in the reassembly-lab census (the joined event
+  // decodes no srcip in any shape) and is gone.
   assert.match(xml, /<decoder name="sbob-redis-config-check">/);
   assert.ok(!/sbob-redis-audit-cgroup/.test(xml), "no preemptable cgroup decoder roots");
   assert.match(xml, /cgroup attribution INERT on 4\.14\.6/, "decoder file documents the INERT tier honestly");
-  assert.match(xml, /<decoder name="sbob-redis-saddr">/, "saddr child decoder present");
-  assert.match(xml, /<parent>auditd<\/parent>/, "saddr decoder is a CHILD of the shipped auditd root");
+  assert.ok(!xml.includes("sbob-redis-saddr"), "saddr child decoder removed (Base-only, issue #50)");
+  assert.ok(!xml.includes("<parent>auditd</parent>"), "no child-of-auditd decoders");
 
   const decoders = [...xml.matchAll(/<decoder name="(sbob-redis-audit-cgroup[^"]*)">([\s\S]*?)<\/decoder>/g)];
   assert.equal(decoders.length, 0, "three sibling cgroup decoders");
@@ -124,8 +124,12 @@ test("drift rules reuse the linux section engine with mode A comments in the aud
   assert.ok(audit.includes("cgroup"), "audit fragment mentions the cgroup requirement");
   const xml = byPath(files).get("wazuh/rules/sbob/100000_redis_k8s-node.xml")!;
   // the core linux drift rules are present with the same ids as the linux bundle
-  for (const id of [100000, 100011, 100012, 100020, 100021, 100022, 100030, 100031, 100032])
+  for (const id of [100000, 100011, 100012, 100020, 100021, 100022, 100030])
     assert.ok(ruleBlock(xml, id), `linux section rule ${id} reused`);
+  // Base-only (issue #50): the srcip CDB egress chain is gone — it could
+  // never fire in the joined shape
+  assert.ok(!xml.includes('id="100031"'), "egress srcip drift removed (Base-only)");
+  assert.ok(!xml.includes('id="100032"'), "egress sustained removed with its parent");
   assert.ok(ir.coverageNotes.length > 0, "ir carries coverage notes");
 });
 
