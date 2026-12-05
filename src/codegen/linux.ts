@@ -4,13 +4,16 @@
  *
  * Emits, per workload:
  *   - wazuh/audit/sbob/<name>.rules        auditctl fragment (Mode A preferred)
- *   - wazuh/decoders/sbob/<name>.xml       config-check decoder ONLY — the
- *                                          shipped auditd decoder family
- *                                          (0365-0380) preempts custom audit
- *                                          roots on 4.14.6, so audit lines are
+ *   - wazuh/decoders/sbob/<name>.xml       config-check decoder + the saddr
+ *                                          child decoder (below) — the shipped
+ *                                          auditd decoder family (0365-0380)
+ *                                          preempts custom audit ROOT decoders
+ *                                          on 4.14.6, so audit lines are
  *                                          decoded by the SHIPPED family into
- *                                          audit.* fields and no custom audit
- *                                          decoders are emitted
+ *                                          audit.* fields; the ONLY custom
+ *                                          audit decode is the CHILD-of-auditd
+ *                                          saddr decoder (no root, nothing
+ *                                          preempted)
  *   - wazuh/lists/sbob/<name>/*            CDB allowlists (execs,
  *                                          egress_saddrs saddr-hex keys,
  *                                          ingress_addrs informational,
@@ -27,18 +30,41 @@
  * manager, issue #42):
  *   - audit events decode through the SHIPPED auditd decoder family; rules
  *     scope on the shipped fields audit.key / audit.type / audit.exe /
- *     audit.command / audit.directory.name (PATH records), audit.id, and the
- *     static srcip (SOCKADDR saddr spelling). The shipped ruleset group is
- *     "audit" (never "auditd").
+ *     audit.command / audit.id and the static srcip (SOCKADDR saddr
+ *     spelling). The shipped ruleset group is "audit" (never "auditd").
+ *   - MULTI-RECORD REASSEMBLY (issue #50, reassembly-lab evidence PR #51 +
+ *     the 2026-12-04 census run): the production agent shape is ONE log
+ *     entry per audit serial carrying all its records, and the shipped
+ *     decoder family CO-DECODES them into a single event — audit.key (SYSCALL
+ *     record) and audit.file.name (PATH record, UNQUOTED) coexist. The
+ *     SOCKADDR record is NOT decoded in the joined event at all (the census
+ *     decoded output carries no srcip and no SOCKADDR-sourced field; the
+ *     shipped family decodes saddr= hex into the STATIC srcip only when the
+ *     SOCKADDR record LEADS the event), so the bundle ships a CHILD-of-auditd
+ *     decoder (sbob-<name>-saddr) that extracts the saddr= hex from anywhere
+ *     in the joined entry into the STATIC srcip, restoring the egress
+ *     address condition in the production shape. Consequences:
+ *     (a) route-based bases (audit.type=PATH /
+ *     audit.type=SOCKADDR) never match the production shape — the joined
+ *     event decodes with audit.type=SYSCALL — so every base is KEY-scoped
+ *     like the exec base; (b) PATH values scope on audit.file.name
+ *     (unquoted), NOT audit.directory.name (quoted; that spelling only
+ *     appears for a PATH record fed as a lone line, which the replay
+ *     harnesses no longer do — they group records per serial);
+ *     (c) key-scoped bases make cross-bundle coexistence safe: two workload
+ *     bundles on one manager cannot shadow each other's opens/egress rules
+ *     (issue #50 option 1).
  *   - CDB list sources in <list> must be ossec.conf-relative paths
  *     ("etc/lists/sbob/…") and every list must be DECLARED with a <list>
  *     element in ossec.conf — an undeclared list warns and the rule is
  *     ignored ("List could not be loaded. Rule will be ignored").
  *     <list> conditions on the STATIC srcip field are allowed; PCRE2 conditions
  *     on srcip are not ("Field 'srcip' is static").
- *   - SOCKADDR records decode saddr= hex into the static srcip field, so the
- *     egress allowlist keys are the saddr hex spellings (padded 32-hex and
- *     truncated 16-hex forms) of each declared peer ip:port.
+ *   - SOCKADDR records decode saddr= hex into the static srcip field when the
+ *     SOCKADDR record leads the event (shipped family) or anywhere in the
+ *     entry via the bundle's saddr child decoder, so the egress allowlist
+ *     keys are the saddr hex spellings (padded 32-hex and truncated 16-hex
+ *     forms) of each declared peer ip:port.
  *   - frequency correlation needs if_matched_sid + same_field; an empty
  *     <same_field/> never correlates.
  *
@@ -50,7 +76,7 @@ import { SbobError } from "../errors.ts";
 import { negatedAlternation, REGEX_BUDGET_BYTES } from "../regexp.ts";
 import type { IdAllocator } from "../ruleids.ts";
 import type { IR } from "../types.ts";
-import type { XmlRule } from "./xml.ts";
+import type { Decoder, XmlRule } from "./xml.ts";
 import { renderDecoder, renderRuleFile, xmlFileHeader } from "./xml.ts";
 import { signatureAuditLines, signatureExemptListFiles, signatureRulesShared, signatureCoverageNotes } from "./signatures.ts";
 import {
@@ -94,10 +120,10 @@ export function labNote(alloc: IdAllocator): string {
  */
 export const F = {
   key: "audit.key",                       // -k <key> (Mode A/B sbob keys)
-  type: "audit.type",                     // SYSCALL / PATH / SOCKADDR record
+  type: "audit.type",                     // SYSCALL record (joined events decode type=SYSCALL)
   exe: "audit.exe",                       // exe="…"
   command: "audit.command",               // comm="…"
-  path: "audit.directory.name",           // PATH records: name="…" (WITH quotes)
+  file: "audit.file.name",                // PATH record inside a JOINED multi-record event (UNQUOTED, issue #50)
   id: "audit.id",                         // audit(…:<id>) event id
 } as const;
 
@@ -116,33 +142,28 @@ export function dotSafe(s: string): string {
 const REGEX_BUDGET = REGEX_BUDGET_BYTES;
 
 /**
- * Negated-allowlist regex over an opens path value. The shipped auditd decoder
- * decodes PATH name="…" fields WITH their surrounding quotes, so allowed
- * values must be quote-anchored: the returned regex full-matches `"…"`
- * strings that are NOT one of the allowed spellings. Path fragments are
- * transformed so a segment wildcard can never cross the closing quote
- * ([^/] -> [^/"]). Bold honest limitation: CDB keys are fragile in quoted
- * form, so opens allowlisting is pure PCRE2 on Linux (no CDB list).
+ * Negated-allowlist regex over an opens path value (issue #50 shape). In a
+ * JOINED multi-record event — the production agent shape, reassembly-lab
+ * verified (PR #51) — the PATH record decodes into audit.file.name with the
+ * value UNQUOTED (/etc/passwd, no surrounding quotes), so the negation
+ * full-matches path strings that are NOT one of the allowed spellings.
+ * Path fragments keep their [^/] segment classes: a segment wildcard can
+ * never cross a path separator. CDB keys are exact-only and cannot express
+ * the wildcard entries, so opens allowlisting stays pure PCRE2 on Linux.
  */
-export function quotedNameNegation(exact: string[], patterns: string[]): string | null {
+export function fileNameNegation(exact: string[], patterns: string[]): string | null {
   const alts: string[] = [];
   for (const e of exact) alts.push(dotSafe(e));
-  // segment classes inside compiled fragments must not cross the closing quote
-  for (const p of patterns) alts.push(quoteSafeClassFragment(p));
+  for (const p of patterns) alts.push(p);
   if (alts.length === 0) return null;
-  const alt = alts.map((a) => `${a}"$`).join("|");
+  const alt = alts.map((a) => `${a}$`).join("|");
   if (alt.length > REGEX_BUDGET) {
     throw new SbobError(
       "ERR_REGEX_BUDGET",
       `compiled opens negation is ${alt.length} bytes, exceeding the ${REGEX_BUDGET}-byte cap; split the workload or reduce wildcarded entries`,
     );
   }
-  return `^"(?!${alt})[^"]+"$`;
-}
-
-/** Transform (used by quotedNameNegation) — exported for tests. */
-export function quoteSafeClassFragment(p: string): string {
-  return p.replace(/\[\^\/\]/g, '[^/"]');
+  return `^(?!(?:${alt})).+$`;
 }
 
 // ---------------------------------------------------------------------------
@@ -216,6 +237,28 @@ export function egressSaddrKeys(ir: IR): EgressSaddrKeys {
     }
   }
   return { keys: [...keys].sort(), nonEvaluable, anyIp, notes };
+}
+
+/**
+ * Child-of-auditd decoder that extracts the SOCKADDR saddr= hex into the
+ * STATIC srcip. The shipped auditd decoder family decodes a SOCKADDR record
+ * only when it LEADS the event; in the production joined shape (one log
+ * entry per audit serial, SYSCALL first) the SOCKADDR record is not decoded
+ * at all (reassembly-lab census, 2026-12-04, issue #50) — the key-scoped
+ * egress drift chain would be address-blind without this child. A CHILD
+ * decoder does not preempt the shipped family (the M7.3 root-preemption
+ * finding was about ROOT decoders); it is idempotent with the shipped
+ * decode on SOCKADDR-leading lines.
+ */
+export function saddrDecoder(name: string): Decoder {
+  return {
+    name: `sbob-${name}-saddr`,
+    parent: "auditd",
+    regex: "saddr=([0-9A-Fa-f]+)",
+    order: "srcip",
+    comment:
+      "child of the SHIPPED auditd decoder: extracts the SOCKADDR saddr= hex from anywhere in the joined per-serial entry into the STATIC srcip (the shipped family skips a non-leading SOCKADDR record — reassembly-lab census, issue #50); the saddr hex spelling is the egress_saddrs CDB key domain",
+  };
 }
 
 /**
@@ -320,9 +363,9 @@ export function cdbListFiles(ir: IR, name: string): BundleFile[] {
         s.execs.exact.map((e) => `${e}:1`).join("\n") + "\n",
     });
   }
-  // NOTE: no opens list on Linux — PATH values decode WITH surrounding quotes
-  // (audit.directory.name carries `"/path"`), which makes CDB keys fragile;
-  // the opens drift rule uses a quote-anchored PCRE2 negation instead.
+  // NOTE: no opens list on Linux — CDB keys are exact-only and cannot express
+  // the wildcard opens entries; the opens drift rule uses an anchored PCRE2
+  // negation on audit.file.name (unquoted joined-event decode, issue #50) instead.
   const egressKeys = egressSaddrKeys(ir);
   if (s.egress && egressKeys.keys.length > 0) {
     files.push({
@@ -444,34 +487,30 @@ export function linuxSectionRules(ir: IR, alloc: IdAllocator): XmlRule[] {
       id: baseId,
       level: 0,
       ifGroup: SHIPPED_AUDIT_GROUP,
-      fields: [
-        { name: F.type, regex: "^PATH$" },
-        { name: F.path, regex: '^"[^"]+"$' },
-      ],
-      description: `SBoB base: PATH record observed (opens scope ${name})`,
+      fields: [{ name: F.key, regex: `^sbob-open(?:-${dotSafe(name)})?$` }],
+      description: `SBoB base: open event on sbob scope (opens ${name})`,
       groups: groups(["sbob-open"]),
       comment:
-        "modes base on the ROUTE (record type + a quoted name), not the audit key: auditd interleaves the key only on the SYSCALL line; " +
-        "workload scoping via Mode A exe-filtered audit rules",
+        "KEY-scoped like the exec base (issue #50 option 1): in the production agent shape the auditd records of one serial are reassembled into ONE decoded event (audit.key from the SYSCALL record + audit.file.name from the PATH record co-decode — reassembly-lab, PR #51), and the joined event decodes audit.type=SYSCALL, so a route-based base (type=PATH) would never match; key-scoping also lets multiple workload bundles coexist on one manager without cross-bundle rule shadowing",
     });
-    const neg = quotedNameNegation(s.opens.exact, s.opens.patterns);
+    const neg = fileNameNegation(s.opens.exact, s.opens.patterns);
     if (neg !== null) {
       rules.push({
         id: driftId,
         level: 9,
         ifSid: baseId,
-        fields: [{ name: F.path, regex: neg }],
-        description: `SBoB drift: file open $(audit.directory.name) not declared in opens[] of ${name} SBoB v${ver}`,
+        fields: [{ name: F.file, regex: neg }],
+        description: `SBoB drift: file open $(audit.file.name) not declared in opens[] of ${name} SBoB v${ver}`,
         groups: groups(["sbob-drift", "file-access"]),
         mitre: ["T1005"],
         options: ["no_full_log"],
-        comment: "quote-anchored negation — audit.directory.name decodes WITH its quotes; no CDB list (quoted keys are fragile)",
+        comment: "anchored negation on audit.file.name (UNQUOTED — joined multi-record decode, issue #50); no CDB list (exact-key lists cannot express the wildcard entries)",
       });
       rules.push(
         sustainedRule(
           sustainedId,
           driftId,
-          { name: F.path },
+          { name: F.file },
           `SBoB sustained drift: repeated undeclared file opens on ${name} (8 in 120s)`,
           groups(["sbob-drift", "file-access", "sustained"]),
         ),
@@ -491,10 +530,11 @@ export function linuxSectionRules(ir: IR, alloc: IdAllocator): XmlRule[] {
       id: baseId,
       level: 0,
       ifGroup: SHIPPED_AUDIT_GROUP,
-      fields: [{ name: F.type, regex: "^SOCKADDR$" }],
-      description: `SBoB base: outbound SOCKADDR observed (${name})`,
+      fields: [{ name: F.key, regex: `^sbob-connect(?:-${dotSafe(name)})?$` }],
+      description: `SBoB base: outbound connect event on sbob scope (egress ${name})`,
       groups: groups(["sbob-connect"]),
-      comment: "SOCKADDR records decode saddr= hex into the STATIC srcip field (shipped auditd family)",
+      comment:
+        "KEY-scoped like the exec base (issue #50 option 1): the joined production event decodes audit.type=SYSCALL, so a route-based base (type=SOCKADDR) never matches the production shape; the SOCKADDR record is not decoded by the shipped family in the joined event — the bundle's sbob-<name>-saddr child decoder extracts the saddr= hex into the STATIC srcip of the same event; key-scoping also lets multiple egress-bearing bundles coexist on one manager without cross-bundle rule shadowing",
     });
     const hasDnsOnly = s.egress.entries.every((e) => e.addrEntries.length === 0 && !e.anyIp);
     if (keys.keys.length > 0 && !keys.anyIp) {
@@ -510,6 +550,7 @@ export function linuxSectionRules(ir: IR, alloc: IdAllocator): XmlRule[] {
         options: ["no_full_log"],
         comment:
           "CDB on the STATIC srcip field (PCRE2 conditions on static fields are rejected by analysisd; list lookups on static fields ARE allowed). " +
+          "In the joined production shape the srcip is decoded by the bundle's sbob-<name>-saddr child decoder (the shipped family skips a non-leading SOCKADDR record). " +
           "The list keys are the saddr hex spellings (both padded + truncated) of the declared ip:port peers. " +
           (keys.nonEvaluable
             ? "NOTE: at least one egress[] entry is not saddr-evaluable (non-/32, port-less, IPv6 or DNS-only) — honest gap, TDS 8"
@@ -571,16 +612,19 @@ export function generateLinuxBundle(ir: IR, alloc: IdAllocator): BundleFile[] {
   // 2. CDB allowlists -----------------------------------------------------------
   for (const f of cdbListFiles(ir, name)) files.push(f);
 
-  // 3. decoder file: the config-check decoder ONLY. The shipped auditd decoder
-  //    family (0365-0380) preempts custom audit ROOT decoders on wazuh
-  //    4.14.6 — audit lines decode through the shipped family into audit.*
-  //    fields, and a custom audit root would never run (M7.3 work item
-  //    RESOLVED this way; see docs and issue #42).
+  // 3. decoder file: the config-check decoder + the saddr child decoder. The
+  //    shipped auditd decoder family (0365-0380) preempts custom audit ROOT
+  //    decoders on wazuh 4.14.6 — audit lines decode through the shipped
+  //    family into audit.* fields, and a custom audit root would never run
+  //    (M7.3 work item RESOLVED this way; see docs and issue #42). The saddr
+  //    decoder is a CHILD of the shipped auditd decoder (nothing preempted)
+  //    and exists because the shipped family skips a non-leading SOCKADDR
+  //    record in the joined production shape (reassembly-lab census, #50).
   {
-    const decoders = [configCheckDecoder(name)];
+    const decoders = [configCheckDecoder(name), saddrDecoder(name)];
     const xml = [
       xmlFileHeader(
-        `sbob decoders for workload ${name} — config-check digest only (audit lines ride the SHIPPED auditd decoder family)`,
+        `sbob decoders for workload ${name} — config-check digest + saddr child decoder (audit lines ride the SHIPPED auditd decoder family; the saddr child only restores the SOCKADDR record the shipped family skips in the joined per-serial shape)`,
         name,
         labNote(alloc),
       ),
@@ -644,13 +688,14 @@ export function generateLinuxBundle(ir: IR, alloc: IdAllocator): BundleFile[] {
             coverageNotes: [
               ...ir.coverageNotes,
               ...signatureCoverageNotes(ir),
-              "wazuh-4.14: rules ride the SHIPPED auditd decoder fields (audit.*) under the shipped 'audit' group; no custom audit decoders are emitted (the shipped family preempts custom audit roots)",
+              "wazuh-4.14: rules ride the SHIPPED auditd decoder fields (audit.*) under the shipped 'audit' group; no custom audit ROOT decoders are emitted (the shipped family preempts custom audit roots) — the bundle ships one CHILD-of-auditd decoder (sbob-<workload>-saddr) that extracts the SOCKADDR saddr= hex into the STATIC srcip (the shipped family skips a non-leading SOCKADDR record in the joined shape; reassembly-lab census, issue #50)",
               "wazuh-4.14: frequency/timeframe are rule attributes; sustained children correlate via if_matched_sid + same_field (srcip correlation uses same_srcip)",
               "wazuh-4.14: correlation context accumulates only while the parent rule WINS the matched-rule selection — when a level-12 signature overlay wins the event (e.g. sensitive-file), the drift-parent sustained rule cannot fire; overlay repetition is escalated by the (0,9) sustained-signature child (issue #42)",
               "wazuh-4.14: CDB lists must be declared with <list> elements in the manager's ossec.conf (ossec.conf-relative 'etc/lists/…' spelling); an undeclared list is a loader warning and the rule is ignored",
-              "wazuh-4.14: opens values decode WITH surrounding quotes (audit.directory.name) — the opens allowlist is a quote-anchored PCRE2 negation, not a CDB list",
+              "wazuh-4.14: multi-record audit events reassemble into ONE decoded event (issue #50, reassembly-lab PR #51): audit.key (SYSCALL) and audit.file.name (PATH, UNQUOTED) co-decode — the opens allowlist is an anchored PCRE2 negation on audit.file.name, not a CDB list",
+              "wazuh-4.14: opens/egress base rules are KEY-scoped (sbob-open / sbob-connect, like the exec base) — joined events decode audit.type=SYSCALL, and key-scoping lets multiple workload bundles coexist on one manager without cross-bundle rule shadowing (issue #50)",
               ...(egressKeys.keys.length > 0
-                ? ["wazuh-4.14: egress allowlist keys are saddr hex spellings (padded 32-hex + truncated 16-hex) matched on the STATIC srcip field via a CDB list (PCRE2 on static fields is rejected; list lookups are allowed)"]
+                ? ["wazuh-4.14: egress allowlist keys are saddr hex spellings (padded 32-hex + truncated 16-hex) matched on the STATIC srcip field via a CDB list (PCRE2 on static fields is rejected; list lookups are allowed); in the joined shape the srcip is decoded by the bundle's sbob-<workload>-saddr child decoder — the shipped family decodes a SOCKADDR record only when it leads the event (reassembly-lab census, issue #50)"]
                 : []),
               ...egressKeys.notes,
             ],

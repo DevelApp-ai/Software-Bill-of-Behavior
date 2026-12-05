@@ -8,12 +8,36 @@ name: SBoB reassembly lab (audit multi-record event coexistence, issue #50)
 # fixed (option 1); the line-by-line logtest replay is then the thing that
 # must group records per serial.
 #
-# Probes (both ride the shipped 'audit' group, no custom decoders):
+# Probes (all ride the shipped 'audit' group; the egress probe additionally
+# declares a CDB list because PCRE2 conditions on the STATIC srcip field are
+# rejected by analysisd while list lookups are allowed):
 #   999982  key-only control: matches audit.key on the bare SYSCALL line —
 #           MUST fire in every mode; if it does not, the mechanics failed
 #           and the measurement is void (lane fails loudly).
-#   999981  key+path probe: requires audit.key AND audit.directory.name in
-#           the same decoded event — the reassembly measurement.
+#   999981  key+path probe: requires audit.key AND audit.file.name in
+#           the same decoded event — the opens reassembly measurement.
+#   999978  egress key-only control: matches the egress probe key on the bare
+#           egress SYSCALL line — MUST fire, else the egress measurement is
+#           void (lane fails loudly).
+#   999979  key+srcip egress probe: requires audit.key AND a CDB hit on the
+#           STATIC srcip in the same decoded event (the SOCKADDR record's
+#           saddr= hex) — the egress reassembly measurement (issue #50: the
+#           egress base must be key-scoped in the joined shape too).
+#   999977  srcip-only probe (NO audit.key condition): isolates whether the
+#           saddr hex reaches the STATIC srcip per event shape — replayed on
+#           the bare SOCKADDR line, on the joined egress event, and on a
+#           joined egress event carrying an UNRELATED key (no key-scoped lab
+#           rule can fire there, so a hit is pure srcip evidence). The run of
+#           2026-12-04 returned NO-REASSEMBLY (egress) on the 999979 probe,
+#           so this census round ALSO dumps the shipped audit-family decoder
+#           definitions that mention SOCKADDR/saddr and the full logtest
+#           responses of both egress shapes into the verdict comment.
+#           Bundle-decoder round (after the shipped-family measurements): the
+#           issue-#50 fix ships a CHILD-of-auditd decoder extracting saddr=
+#           hex into the STATIC srcip; the lane installs one
+#           (sbob-reassembly-saddr) and re-probes the same events — the
+#           EGRESS-RESTORED / EGRESS-STILL-BLIND verdict says whether a child
+#           decoder runs for non-leading records on 4.14.6.
 #
 # Verdicts (lane is GREEN in both cases — this is a measurement, not a gate):
 #   REASSEMBLY-SUPPORTED   joined event fires 999981; single lines do not
@@ -26,6 +50,8 @@ on:
   pull_request:
     paths:
       - ".github/workflows/reassembly-lab.yml"
+      - "src/codegen/linux.ts"
+      - "src/codegen/signatures.ts"
 
 permissions:
   contents: read
@@ -83,9 +109,37 @@ jobs:
               <field name="audit.directory.name">/etc/passwd</field>
               <description>REASSEMBLY LAB probe (directory): audit.key AND audit.directory.name coexist in ONE decoded event</description>
             </rule>
+            <rule id="999978" level="3">
+              <if_group>audit</if_group>
+              <field name="audit.key">^sbob-reassembly-egress$</field>
+              <description>REASSEMBLY LAB egress control: audit.key matched (key-only, any mode)</description>
+            </rule>
+            <rule id="999979" level="5">
+              <if_group>audit</if_group>
+              <field name="audit.key">^sbob-reassembly-egress$</field>
+              <list field="srcip" lookup="match_key">etc/lists/sbob/reassembly_egress</list>
+              <description>REASSEMBLY LAB egress probe: audit.key AND the SOCKADDR saddr hex (static srcip) coexist in ONE decoded event</description>
+            </rule>
+            <rule id="999977" level="3">
+              <if_group>audit</if_group>
+              <list field="srcip" lookup="match_key">etc/lists/sbob/reassembly_egress</list>
+              <description>REASSEMBLY LAB srcip-only probe (no key condition): the saddr hex reached the STATIC srcip in this event shape</description>
+            </rule>
           </group>
           XML
           docker cp sbob_reassembly_lab.xml "$WAZUH_CONTAINER:/var/ossec/etc/rules/sbob_reassembly_lab.xml"
+          # the egress probe needs a CDB list (PCRE2 on the static srcip field
+          # is rejected by analysisd; list lookups are allowed) — declare it in
+          # ossec.conf or the loader drops the rule silently
+          docker exec "$WAZUH_CONTAINER" mkdir -p /var/ossec/etc/lists/sbob
+          printf '020001BB7F000001:reassembly-egress-peer\n020001BB7F0000010000000000000000:reassembly-egress-peer\n' \
+            | docker exec -i "$WAZUH_CONTAINER" sh -c 'cat > /var/ossec/etc/lists/sbob/reassembly_egress'
+          docker exec "$WAZUH_CONTAINER" sh -c 'chown -R wazuh:wazuh /var/ossec/etc/lists'
+          docker cp "$WAZUH_CONTAINER:/var/ossec/etc/ossec.conf" ossec.conf
+          awk '/<\/ruleset>/ && !done { print "    <list>etc/lists/sbob/reassembly_egress</list>"; done = 1 } { print }' ossec.conf > ossec.conf.new
+          mv ossec.conf.new ossec.conf
+          docker cp ossec.conf "$WAZUH_CONTAINER:/var/ossec/etc/ossec.conf"
+          docker exec "$WAZUH_CONTAINER" sh -c 'chown wazuh:wazuh /var/ossec/etc/ossec.conf' 
           docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control restart || echo "restart rc=$? (probe below is the gate)"
           code=000
           for i in $(seq 1 60); do
@@ -108,7 +162,19 @@ jobs:
           EV
           # the production agent shape: both records of one audit serial in ONE log entry
           cat syscall-line.txt path-line.txt > joined-event.txt
-          wc -l syscall-line.txt path-line.txt joined-event.txt
+          cat > egress-syscall-line.txt <<'EV'
+          type=SYSCALL msg=audit(1700000002.200:2002): arch=c000003e syscall=42 success=yes exit=0 items=1 ppid=4242 pid=4244 auid=0 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=1 comm="curl" exe="/usr/bin/curl" subj=unconfined key="sbob-reassembly-egress"
+          EV
+          cat > sockaddr-line.txt <<'EV'
+          type=SOCKADDR msg=audit(1700000002.200:2002): saddr=020001BB7F0000010000000000000000
+          EV
+          cat egress-syscall-line.txt sockaddr-line.txt > joined-egress-event.txt
+          # isolation variant: same joined shape, UNRELATED audit key — no
+          # key-scoped lab rule can fire on it, so a 999977 hit there is pure
+          # srcip evidence, unshadowed by the 999978 control
+          sed 's/sbob-reassembly-egress/sbob-reassembly-unrelated/' egress-syscall-line.txt > egress-syscall-unrelated.txt
+          cat egress-syscall-unrelated.txt sockaddr-line.txt > joined-egress-unrelated-event.txt
+          wc -l syscall-line.txt path-line.txt joined-event.txt egress-syscall-line.txt sockaddr-line.txt joined-egress-event.txt egress-syscall-unrelated.txt
 
       - name: Replay through PUT /logtest (shipped auditd decoder family)
         run: |
@@ -130,12 +196,22 @@ jobs:
           J=$(replay joined-event.txt)     || { echo "FAIL: joined replay transport error"; echo "$J"; exit 1; }
           S=$(replay syscall-line.txt)     || { echo "FAIL: syscall replay transport error"; echo "$S"; exit 1; }
           P=$(replay path-line.txt)        || { echo "FAIL: path replay transport error"; echo "$P"; exit 1; }
+          JE=$(replay joined-egress-event.txt) || { echo "FAIL: joined egress replay transport error"; echo "$JE"; exit 1; }
+          SE=$(replay egress-syscall-line.txt) || { echo "FAIL: egress syscall replay transport error"; echo "$SE"; exit 1; }
+          PE=$(replay sockaddr-line.txt)      || { echo "FAIL: sockaddr replay transport error"; echo "$PE"; exit 1; }
+          XE=$(replay joined-egress-unrelated-event.txt) || { echo "FAIL: joined egress (unrelated key) replay transport error"; echo "$XE"; exit 1; }
           echo "--- joined event response (alert + decoded output) ---"
           echo "$J" | head -c 3000
           echo "--- bare SYSCALL line response ---"
           echo "$S" | head -c 1000
           echo "--- bare PATH line response ---"
           echo "$P" | head -c 1000
+          echo "--- joined EGRESS event response (alert + decoded output) ---"
+          echo "$JE" | head -c 3000
+          echo "--- bare SOCKADDR line response ---"
+          echo "$PE" | head -c 1000
+          echo "--- joined EGRESS event with UNRELATED key (isolation variant) ---"
+          echo "$XE" | head -c 1000
           echo "--- manager ossec.log (logtest/decoder diagnostics) ---"
           docker exec "$WAZUH_CONTAINER" sh -c 'grep -iE "logtest|audit" /var/ossec/logs/ossec.log | tail -30' || true
 
@@ -143,22 +219,192 @@ jobs:
           ctrl_join=$( { fired "$J" 999982 || fired "$J" 999981 || fired "$J" 999980; } && echo yes || echo no)
           probe_join=$( { fired "$J" 999981 || fired "$J" 999980; } && echo yes || echo no)
           probe_path=$(fired "$P" 999981 && echo yes || echo no)
+          egress_ctrl_sys=$(fired "$SE" 999978 && echo yes || echo no)
+          egress_ctrl_join=$( { fired "$JE" 999978 || fired "$JE" 999979; } && echo yes || echo no)
+          egress_probe_join=$(fired "$JE" 999979 && echo yes || echo no)
+          egress_probe_sockaddr=$(fired "$PE" 999979 && echo yes || echo no)
+          srcip_only_sockaddr=$(fired "$PE" 999977 && echo yes || echo no)
+          srcip_only_join=$(fired "$JE" 999977 && echo yes || echo no)
+          srcip_only_unrelated=$(fired "$XE" 999977 && echo yes || echo no)
+          unrelated_key_ctrl=$(fired "$XE" 999978 && echo yes || echo no)
           {
-            echo "control 999982 (key-only) on bare SYSCALL line: $ctrl_sys"
-            echo "control 999982 (key-only) on joined event:      $ctrl_join"
-            echo "probe   999981/999980 (key+path) on joined event: $probe_join"
-            echo "probe   999981 (key+path) on bare PATH line:     $probe_path"
+            echo "control  999982 (key-only) on bare SYSCALL line: $ctrl_sys"
+            echo "control  999982 (key-only) on joined event:      $ctrl_join"
+            echo "probe    999981/999980 (key+path) on joined event: $probe_join"
+            echo "probe    999981 (key+path) on bare PATH line:     $probe_path"
+            echo "control  999978 (egress key-only) on bare egress SYSCALL line: $egress_ctrl_sys"
+            echo "control  999978 (egress key-only) on joined egress event:      $egress_ctrl_join"
+            echo "probe    999979 (key+srcip) on joined egress event:          $egress_probe_join"
+            echo "probe    999979 (key+srcip) on bare SOCKADDR line:           $egress_probe_sockaddr"
+            echo "probe    999977 (srcip-only, no key) on bare SOCKADDR line:       $srcip_only_sockaddr"
+            echo "probe    999977 (srcip-only, no key) on joined egress event:      $srcip_only_join (informational: 999978 also fires there)"
+            echo "probe    999977 (srcip-only, no key) on joined egress, other key: $srcip_only_unrelated (isolated: no key-scoped rule can fire)"
+            echo "control  999978 on joined egress, other key:                     $unrelated_key_ctrl (must be no)"
+            echo ""
+            echo "census   shipped audit-family decoder definitions mentioning SOCKADDR/saddr:"
+            docker exec "$WAZUH_CONTAINER" sh -c 'grep -rn -B3 -A14 "SOCKADDR" /var/ossec/ruleset/decoders/ 2>/dev/null | head -c 3500' || true
+            echo ""
+            echo "census   joined egress event (probe key) — full logtest response:"
+            echo "$JE" | head -c 2500
+            echo ""
+            echo "census   bare SOCKADDR line — full logtest response:"
+            echo "$PE" | head -c 2500
+            echo ""
+            echo "census   joined egress event (unrelated key) — full logtest response:"
+            echo "$XE" | head -c 2500
           } | tee probe-results.txt
 
           # mechanics must hold, else the measurement is void
           [ "$ctrl_sys" = yes ] || { echo "FAIL: control rule did not fire on the bare SYSCALL line — mechanics broken (rule not loaded / decoder mismatch)"; exit 1; }
           [ "$ctrl_join" = yes ] || { echo "FAIL: control rule did not fire on the joined event — mechanics broken"; exit 1; }
           [ "$probe_path" = no ] || { echo "FAIL: probe fired on the bare PATH line — audit.key somehow present on a PATH-only event; investigate"; exit 1; }
+          [ "$egress_ctrl_sys" = yes ] || { echo "FAIL: egress control rule did not fire on the bare egress SYSCALL line — egress mechanics broken (rule not loaded / CDB list not declared)"; exit 1; }
+          [ "$egress_ctrl_join" = yes ] || { echo "FAIL: egress control rule did not fire on the joined egress event — egress mechanics broken"; exit 1; }
+          [ "$unrelated_key_ctrl" = no ] || { echo "FAIL: egress key control fired on an UNRELATED key — probe isolation broken, census void"; exit 1; }
 
           if [ "$probe_join" = yes ]; then
-            echo "VERDICT: REASSEMBLY-SUPPORTED — the shipped auditd decoder family co-decodes audit.key and audit.directory.name in one multi-record event (wazuh 4.14.6, manager logtest API). Key-scoped opens/egress base rules are viable in production (issue #50 option 1); the line-by-line replay harnesses must group records per serial." | tee verdict.txt
+            echo "VERDICT: REASSEMBLY-SUPPORTED (opens) — the shipped auditd decoder family co-decodes audit.key and audit.file.name in one multi-record event (wazuh 4.14.6, manager logtest API). Key-scoped opens base rules are viable in production (issue #50 option 1); the replay harnesses group records per serial." | tee verdict.txt
           else
-            echo "VERDICT: NO-REASSEMBLY — the manager does not co-decode key+path for multi-record events via logtest; key-scoped bases would not match in this replay model (issue #50 option 1 blocked on this surface; option 2 lint remains)." | tee verdict.txt
+            echo "VERDICT: NO-REASSEMBLY (opens) — the manager does not co-decode key+path for multi-record events via logtest; key-scoped bases would not match in this replay model (issue #50 option 1 blocked on this surface; option 2 lint remains)." | tee verdict.txt
+          fi
+          if [ "$egress_probe_join" = yes ]; then
+            echo "VERDICT: REASSEMBLY-SUPPORTED (egress) — the SOCKADDR record's saddr= hex co-decodes into the STATIC srcip of the same joined event that carries audit.key, so the key-scoped egress base + srcip CDB drift chain works in the production shape (issue #50)." | tee -a verdict.txt
+          else
+            echo "VERDICT: NO-REASSEMBLY (egress) — the joined event does NOT carry the SOCKADDR srcip alongside audit.key; a key-scoped egress base would be production-blind. Investigate before relying on key-scoped egress rules (issue #50). The srcip-only probes (999977) and the field census above say which shapes decode srcip at all." | tee -a verdict.txt
+          fi
+
+      - name: Bundle saddr decoder probe (does a CHILD-of-auditd decoder restore the joined egress srcip?)
+        if: always()
+        run: |
+          set -o pipefail
+          # the 2026-12-04 census: the shipped auditd family decodes a SOCKADDR
+          # record only when it LEADS the event — the joined per-serial shape
+          # carries NO srcip and no SOCKADDR-sourced field. The issue-#50 fix
+          # ships a CHILD-of-auditd decoder (sbob-<workload>-saddr) extracting
+          # the saddr= hex anywhere in the entry into the STATIC srcip. This
+          # round measures whether a child decoder actually runs on 4.14.6
+          # (custom audit ROOT decoders are preempted — the #42 cgroup finding
+          # was about siblings; a CHILD is a different mechanism).
+          cat > sbob_reassembly_saddr.xml <<'XML'
+          <decoder name="sbob-reassembly-saddr">
+            <parent>auditd</parent>
+            <regex>saddr=([0-9A-Fa-f]+)</regex>
+            <order>srcip</order>
+          </decoder>
+          XML
+          docker cp sbob_reassembly_saddr.xml "$WAZUH_CONTAINER:/var/ossec/etc/decoders/sbob_reassembly_saddr.xml"
+          docker exec "$WAZUH_CONTAINER" sh -c 'chown wazuh:wazuh /var/ossec/etc/decoders/sbob_reassembly_saddr.xml'
+          # config test first (the lab-validate gate recipe: wazuh-analysisd -t
+          # is silent when the ruleset loads clean) — any output is dumped into
+          # the verdict comment as diagnostics; the probes below stay the gate
+          cfgtest=$(docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-analysisd -t 2>&1 || true)
+          if [ -n "$cfgtest" ]; then
+            {
+              echo ""
+              echo "--- bundle saddr child decoder: wazuh-analysisd -t config-test diagnostics ---"
+              echo "$cfgtest" | head -c 2500
+            } | tee -a probe-results.txt
+          fi
+          docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control restart || echo "restart rc=$? (probe below is the gate)"
+          # wait for ANALYSISD, not just the API: a single status grep races the
+          # boot and produced false decoder-rejected failures on 2026-12-04
+          analysisd_up=no
+          for i in $(seq 1 60); do
+            # process presence first (wazuh-control status can lie after a double
+            # restart); plain grep, not -q, so pipefail cannot turn a SIGPIPE
+            # from an early-exiting grep into a false negative
+            if docker exec "$WAZUH_CONTAINER" ps aux 2>/dev/null | grep -v grep | grep wazuh-analysisd >/dev/null 2>&1; then
+              analysisd_up=yes; break
+            fi
+            if docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control status 2>/dev/null | grep "analysisd.*running" >/dev/null 2>&1; then
+              analysisd_up=yes; break
+            fi
+            sleep 5
+          done
+          egress_decoder_rejected() {
+            {
+              echo ""
+              echo "--- bundle saddr child decoder: analysisd did not come up after restart — full diagnostics ---"
+              echo "[wazuh-control status]"
+              docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control status 2>&1 || true
+              echo "[process table (wazuh)]"
+              docker exec "$WAZUH_CONTAINER" ps aux 2>&1 | grep -i wazuh || true
+              echo "[ossec.log UNFILTERED tail]"
+              docker exec "$WAZUH_CONTAINER" sh -c 'tail -c 4000 /var/ossec/logs/ossec.log' || true
+              echo "[docker container log tail]"
+              docker logs --tail 40 "$WAZUH_CONTAINER" 2>&1 || true
+              echo "[recovery experiment: remove the child decoder, restart, wait again]"
+              docker exec "$WAZUH_CONTAINER" sh -c 'rm -f /var/ossec/etc/decoders/sbob_reassembly_saddr.xml' || true
+              docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control restart >/dev/null 2>&1 || true
+              recovery=no
+              for i in $(seq 1 40); do
+                if docker exec "$WAZUH_CONTAINER" ps aux 2>/dev/null | grep -v grep | grep wazuh-analysisd >/dev/null 2>&1; then recovery=yes; break; fi
+                if docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control status 2>/dev/null | grep "analysisd.*running" >/dev/null 2>&1; then recovery=yes; break; fi
+                sleep 5
+              done
+              echo "recovery: analysisd came up after removing the child decoder: $recovery"
+              if [ "$recovery" = yes ]; then
+                echo "=> the child decoder file is what breaks analysisd at runtime (wazuh-analysisd -t stays silent about it); see the ossec.log tail above for the loader message"
+              else
+                echo "=> analysisd is down even without the child decoder — lab/manager infrastructure, not the decoder"
+              fi
+            } | tee -a probe-results.txt
+            echo "VERDICT: EGRESS-DECODER-REJECTED — analysisd did not come up (or died) with the child decoder installed (full diagnostics + recovery experiment above); the egress chain needs a different production design (issue #50)." | tee -a verdict.txt
+            exit 1
+          }
+          if [ "$analysisd_up" != yes ]; then
+            egress_decoder_rejected
+          fi
+          # fresh JWT with retries — bash -e kills an unprotected
+          # TOKEN=$(curl ...) on the first refused connection while the API
+          # is still restarting, so tolerate curl failures and retry
+          TOKEN=""
+          for i in $(seq 1 30); do
+            TOKEN=$(curl -sk -u "$WAZUH_API_USER:$WAZUH_API_PASS" -X POST "$WAZUH_API/security/user/authenticate?raw=true" || true)
+            if [ -n "$TOKEN" ] && [ "$TOKEN" != "null" ] && ! echo "$TOKEN" | grep -q '^{'; then break; fi
+            sleep 5
+          done
+          if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ] || echo "$TOKEN" | grep -q '^{'; then
+            echo "FAIL: API login failed after decoder install: $TOKEN"; exit 1
+          fi
+          # last guard: the logtest probes need analysisd alive — if it died
+          # between the wait loop and here the probes would read as a false
+          # EGRESS-STILL-BLIND; fail loudly instead
+          if ! docker exec "$WAZUH_CONTAINER" ps aux 2>/dev/null | grep -v grep | grep wazuh-analysisd >/dev/null 2>&1; then
+            if ! docker exec "$WAZUH_CONTAINER" /var/ossec/bin/wazuh-control status 2>/dev/null | grep "analysisd.*running" >/dev/null 2>&1; then
+              egress_decoder_rejected
+            fi
+          fi
+          replay() {
+            jq -n --rawfile e "$1" '{event: $e, log_format: "log", location: "/var/log/audit/audit.log"}' > body.json
+            curl -sk -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+              -X PUT "$WAZUH_API/logtest" -d @body.json
+          }
+          fired() {
+            echo "$1" | jq -e --arg id "$2" '(.data.output.rule.id // .data.rule.id // .alert.rule.id // empty | tostring) == $id' >/dev/null
+          }
+          JE2=$(replay joined-egress-event.txt)              || { echo "FAIL: joined egress replay (decoder round) transport error"; echo "$JE2"; exit 1; }
+          XE2=$(replay joined-egress-unrelated-event.txt)     || { echo "FAIL: joined egress (unrelated key) replay (decoder round) transport error"; echo "$XE2"; exit 1; }
+          PE2=$(replay sockaddr-line.txt)                     || { echo "FAIL: bare sockaddr replay (decoder round) transport error"; echo "$PE2"; exit 1; }
+          restore_join=$(fired "$JE2" 999979 && echo yes || echo no)
+          restore_unrelated=$(fired "$XE2" 999977 && echo yes || echo no)
+          restore_sockaddr=$(fired "$PE2" 999977 && echo yes || echo no)
+          {
+            echo ""
+            echo "--- bundle saddr child decoder installed (sbob-reassembly-saddr, parent auditd) ---"
+            echo "probe    999979 (key+srcip) on joined egress event:        $restore_join"
+            echo "probe    999977 (srcip-only) on joined egress, other key: $restore_unrelated (isolated: no key-scoped rule can fire)"
+            echo "probe    999977 (srcip-only) on bare SOCKADDR line:       $restore_sockaddr"
+            echo "census   joined egress event (probe key) with the decoder — full logtest response:"
+            echo "$JE2" | head -c 2500
+            echo ""
+            echo "census   joined egress event (unrelated key) with the decoder — full logtest response:"
+            echo "$XE2" | head -c 2500
+          } | tee -a probe-results.txt
+          if [ "$restore_join" = yes ] || [ "$restore_unrelated" = yes ]; then
+            echo "VERDICT: EGRESS-RESTORED (bundle saddr child decoder) — the CHILD-of-auditd decoder extracts the SOCKADDR saddr= hex into the STATIC srcip of the joined per-serial event, so the key-scoped egress base + srcip CDB drift chain is viable in the production shape (issue #50 fix as shipped in the bundle)." | tee -a verdict.txt
+          else
+            echo "VERDICT: EGRESS-STILL-BLIND (bundle saddr child decoder did NOT restore the joined srcip) — a child decoder does not run for non-leading records on 4.14.6 either; the egress drift chain needs a different production design (issue #50)." | tee -a verdict.txt
           fi
 
       - name: Post the verdict to the PR

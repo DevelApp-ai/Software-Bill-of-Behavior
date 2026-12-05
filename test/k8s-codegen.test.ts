@@ -89,15 +89,19 @@ test("pod_uid field regex accepts hex UUIDs (dash spelling), rejects garbage", (
   assert.ok(!re.test("0f3c8ed9-9d6b-4a1c-b5f2-7c1e0a9d1234 "), "trailing space rejected");
 });
 
-test("decoder XML: config-check only; custom cgroup decoder roots are NOT emitted (preempted on 4.14.6)", () => {
+test("decoder XML: config-check + saddr child; custom cgroup decoder roots are NOT emitted (preempted on 4.14.6)", () => {
   const { files } = redisK8sBundle();
   const xml = byPath(files).get("wazuh/decoders/sbob/redis-k8s.xml")!;
   // issue #42: the SHIPPED auditd decoder family preempts any custom audit
-  // decoder root on wazuh 4.14.6, so emitting cgroup-attribution decoders
+  // decoder ROOT on wazuh 4.14.6, so emitting cgroup-attribution decoders
   // would be dead XML; the bundle keeps only the config-check digest decoder
+  // plus (issue #50) the CHILD-of-auditd saddr decoder — the shipped family
+  // skips a non-leading SOCKADDR record in the joined per-serial shape
   assert.match(xml, /<decoder name="sbob-redis-config-check">/);
   assert.ok(!/sbob-redis-audit-cgroup/.test(xml), "no preemptable cgroup decoder roots");
   assert.match(xml, /cgroup attribution INERT on 4\.14\.6/, "decoder file documents the INERT tier honestly");
+  assert.match(xml, /<decoder name="sbob-redis-saddr">/, "saddr child decoder present");
+  assert.match(xml, /<parent>auditd<\/parent>/, "saddr decoder is a CHILD of the shipped auditd root");
 
   const decoders = [...xml.matchAll(/<decoder name="(sbob-redis-audit-cgroup[^"]*)">([\s\S]*?)<\/decoder>/g)];
   assert.equal(decoders.length, 0, "three sibling cgroup decoders");

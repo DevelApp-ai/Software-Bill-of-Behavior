@@ -70,7 +70,7 @@ import type { BundleFile } from "./linux.ts";
 const AUDIT_KEY = "audit.key";
 const AUDIT_EXE = "audit.exe";
 const AUDIT_COMMAND = "audit.command";
-const AUDIT_PATH = "audit.directory.name";
+const AUDIT_PATH = "audit.file.name"; // UNQUOTED joined-event PATH decode (issue #50, reassembly-lab PR #51)
 const SHIPPED_AUDIT_GROUP = "audit";
 
 /** ossec.conf-relative prefix for <list> sources (wazuh 4.14 schema). */
@@ -169,15 +169,16 @@ export const AUDIT_KEYED_POLICIES: SigPolicyDef[] = [
 
 /**
  * Sensitive-path watchlist for the sensitive-file-access overlay (TDS 7.4),
- * QUOTE-ANCHORED on the shipped audit.directory.name field: PATH records
- * decode name="…" WITH the surrounding quotes on wazuh 4.14.
+ * anchored on the shipped audit.file.name field: in a JOINED multi-record
+ * event (the production agent shape, reassembly-lab PR #51) the PATH record
+ * decodes name="…" into audit.file.name WITHOUT the surrounding quotes.
  */
 export const SENSITIVE_PATH_REGEX =
-  '^"(?:/etc/(?:shadow|gshadow|sudoers)(?:\\.d/[^"]+)?|/root/\\.ssh/[^"]+|/home/[^/]+/\\.ssh/[^"]+|/etc/ssh/[^"]*_key[^"]*|[^"]*/id_(?:rsa|ed25519|ecdsa)(?:\\.pub)?)"$';
+  '^(?:/etc/(?:shadow|gshadow|sudoers)(?:\\.d/.+)?|/root/\\.ssh/.+|/home/[^/]+/\\.ssh/.+|/etc/ssh/.*_key.*|.*/id_(?:rsa|ed25519|ecdsa)(?:\\.pub)?)$';
 
-/** k8s service-account token mount (projected volume path, TDS 7.4), quoted form. */
+/** k8s service-account token mount (projected volume path, TDS 7.4), unquoted joined-event form (issue #50). */
 export const SA_TOKEN_PATH_REGEX =
-  '^"/var/run/secrets/kubernetes\\.io/serviceaccount/(?:token|ca\\.crt|namespace)"$';
+  '^/var/run/secrets/kubernetes\\.io/serviceaccount/(?:token|ca\\.crt|namespace)$';
 
 // ---------------------------------------------------------------------------
 // rulePolicies helpers
@@ -315,11 +316,11 @@ export function signatureRulesShared(ir: IR, alloc: IdAllocator, emitted: XmlRul
         level: 12,
         ifSid: opensDriftId,
         fields: [{ name: AUDIT_PATH, regex: SENSITIVE_PATH_REGEX }],
-        description: `SBoB signature: sensitive file $(audit.directory.name) accessed (sensitive-file-access policy, TDS 7.4)`,
+        description: `SBoB signature: sensitive file $(audit.file.name) accessed (sensitive-file-access policy, TDS 7.4)`,
         groups: [...groups("sbob-sig-sensitive-file-access"), ["sbob", name, "sbob-signature", "file-access"]],
         mitre: ["T1552.001"],
         options: ["no_full_log"],
-        comment: "severity-raising overlay on the opens drift rule; watchlist per TDS 7.4, quote-anchored (audit.directory.name carries its quotes)",
+        comment: "severity-raising overlay on the opens drift rule; watchlist per TDS 7.4, anchored on audit.file.name (unquoted joined-event PATH decode, issue #50)",
       };
       const comms = exemptComms(ir, "sensitive-file-access");
       if (comms.length > 0) {
@@ -338,7 +339,7 @@ export function signatureRulesShared(ir: IR, alloc: IdAllocator, emitted: XmlRul
         sameField: { name: AUDIT_PATH },
         frequency: 8,
         timeframe: 120,
-        description: `SBoB sustained signature: repeated sensitive-file access $(audit.directory.name) on ${name} (8 in 120s) — sustained exfil pattern (sensitive-file-access policy, TDS 7.4)`,
+        description: `SBoB sustained signature: repeated sensitive-file access $(audit.file.name) on ${name} (8 in 120s) — sustained exfil pattern (sensitive-file-access policy, TDS 7.4)`,
         groups: [...groups("sbob-sig-sensitive-file-access"), ["sbob", name, "sbob-signature", "file-access", "sustained"]],
         options: ["no_full_log"],
         comment:
@@ -352,7 +353,7 @@ export function signatureRulesShared(ir: IR, alloc: IdAllocator, emitted: XmlRul
         level: 12,
         ifSid: opensDriftId,
         fields: [{ name: AUDIT_PATH, regex: SA_TOKEN_PATH_REGEX }],
-        description: `SBoB signature: service-account token material $(audit.directory.name) read (service-account-token-access policy, TDS 7.4)`,
+        description: `SBoB signature: service-account token material $(audit.file.name) read (service-account-token-access policy, TDS 7.4)`,
         groups: [...groups("sbob-sig-sa-token-access"), ["sbob", name, "sbob-signature", "credential-access"]],
         mitre: ["T1552.001"],
         options: ["no_full_log"],

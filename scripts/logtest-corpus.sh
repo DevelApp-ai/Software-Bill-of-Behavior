@@ -6,23 +6,18 @@
 # the generated bundle, and asserts (validated on wazuh-manager 4.14.6):
 #
 #   linux   (M1): benign corpus  -> ZERO drift alerts
-#                 drift corpus   -> 100011 (exec), 100001 (sensitive-file open
-#                                   overlay — the level-12 overlay outshadows
-#                                   the level-9 100021 drift parent in the
-#                                   logtest display, which shows only the
-#                                   highest-level matched rule per line; the
-#                                   corpus open IS /etc/shadow so 100001 is
-#                                   the correct display id), 100031 (connect),
-#                                   100060 (module-load sig), 100062 (ptrace)
-#                 sustained       -> 100012 (execs), 100022 (opens — fires on
-#                                   the undeclared rogue-open rounds, whose
-#                                   winner is the 100021 parent), 100032
-#                                   (egress), 100009 (repeated sensitive-file
-#                                   open: the sustained child of the overlay
-#                                   itself; firing it there is REQUIRED
-#                                   because the overlay steals the winner
-#                                   context from the 100021 parent — see the
-#                                   winner-context note in src/codegen/)
+#                 drift corpus   -> 100011 (exec), 100060 (module-load sig),
+#                                   100062 (ptrace) — the KEY-scoped, single
+#                                   record sections (line-by-line subset,
+#                                   issue #50). The multi-record sections
+#                                   (100001/100021 opens incl. the level-12
+#                                   overlay, 100031 connect) plus their
+#                                   sustained children (100022/100032/100009)
+#                                   are proven by scripts/logtest-api.ts in
+#                                   the JOINED shape (see the SHAPE NOTE
+#                                   below and the winner-context note in
+#                                   src/codegen/)
+#                 sustained       -> 100012 (execs)
 #   windows (M2): benign corpus  -> ZERO drift alerts
 #                 drift corpus   -> 100016 (exec image), 100006 (args, TDS 7.3.4),
 #                                   100026 (file create), 100036 (egress),
@@ -41,8 +36,8 @@
 #                 downstream conditions; see .github/workflows/lab-validate.yml
 #                 which applies it at install time and restores afterwards).
 #   k8s     (M3): benign corpus  -> ZERO drift alerts
-#                 drift corpus   -> same ids as linux (same slot-0 band)
-#                 sustained       -> same ids as linux; attribution is INERT
+#                 drift corpus   -> same line-by-line subset as linux
+#                 sustained       -> same as linux; attribution is INERT
 #                 on 4.14.6 (the shipped auditd decoder family preempts
 #                 custom cgroup-attribution decoder roots, so tier-1 pod
 #                 attribution runs manager-side only via the podmap list —
@@ -51,11 +46,15 @@
 #   php     (PHP2Shell scenario, issue #23 / docs/php2shell-scenario.md):
 #                 benign corpus  -> ZERO drift alerts
 #                 drift corpus   -> 100111 (exec: /bin/sh from a hijacked
-#                                   php-fpm worker, CVE-2026-109618),
-#                                   100121 (open: webshell drop to /var/tmp),
-#                                   100131 (connect: reverse shell/C2,
-#                                   CVE-2026-109619), 100163 (memfd sig)
-#                 sustained       -> 100112, 100122, 100132, 100109
+#                                   php-fpm worker, CVE-2026-109618) and
+#                                   100163 (memfd sig) — the key-scoped,
+#                                   single-record sections; 100121 (open:
+#                                   webshell drop) + 100131 (connect:
+#                                   reverse shell/C2, CVE-2026-109619) and
+#                                   the sustained children are proven by
+#                                   scripts/logtest-api.ts in the JOINED
+#                                   shape (issue #50)
+#                 sustained       -> 100112 (line-by-line subset, issue #50)
 #                 The php case proves the SBoB point: entry vector unknown,
 #                 post-exploit BEHAVIOR is still drift.
 #
@@ -77,6 +76,17 @@
 # wazuh-logtest reads the manager's live ruleset; it does not take a rules
 # path argument.
 #
+# SHAPE NOTE (issue #50, reassembly-lab PR #51): this CLI surface feeds ONE
+# stdin LINE per logtest event, so multi-record audit events (SYSCALL + PATH /
+# SOCKADDR of one serial) CANNOT be expressed here — and the production agent
+# shape is the JOINED event, whose decode carries audit.key and
+# audit.file.name / static srcip together. The sbob base rules are KEY-scoped
+# (they must be: joined events decode audit.type=SYSCALL), so this surface
+# proves the key-scoped sections (execs + signatures + exec-sustained) and
+# the benign silence; the multi-record sections (opens/egress drift +
+# overlays + their sustained children) are proven by the API gate
+# (scripts/logtest-api.ts) which groups records per serial.
+#
 # Wazuh 4.14 logtest output spells matched rules as "\tid: 'NNNNNN'" on
 # stderr (older engines printed "Rule id: NNNNNN" — both are grepped).
 #
@@ -97,11 +107,13 @@ case "$TARGET" in
   linux)
     BENIGN="$CORPUS_DIR/redis-benign.audit"
     DRIFT="$CORPUS_DIR/redis-drift.audit"
-    # 100001 NOT 100021: the sensitive-file overlay (level 12) outshadows the
-    # drift parent (level 9) in the display; the drift open is /etc/shadow.
-    DRIFT_IDS=(100011 100001 100031 100060 100062)
+    # line-by-line subset (issue #50): multi-record sections (opens 100001/
+    # 100021, egress 100031, sustained 100022/100032/100009) are proven by
+    # scripts/logtest-api.ts in the JOINED shape; this CLI surface proves the
+    # key-scoped sections: exec drift + module-load/ptrace signatures.
+    DRIFT_IDS=(100011 100060 100062)
     SUSTAINED="$CORPUS_DIR/redis-sustained.audit"
-    SUSTAINED_IDS=(100012 100022 100032 100009)
+    SUSTAINED_IDS=(100012)
     ;;
   windows)
     BENIGN="$CORPUS_DIR/redis-benign.win.jsonl"
@@ -113,9 +125,10 @@ case "$TARGET" in
   k8s)
     BENIGN="$CORPUS_DIR/redis-benign.k8s.audit"
     DRIFT="$CORPUS_DIR/redis-drift.k8s.audit"
-    DRIFT_IDS=(100011 100001 100031 100060 100062)
+    # line-by-line subset (issue #50) — see the linux case note
+    DRIFT_IDS=(100011 100060 100062)
     SUSTAINED="$CORPUS_DIR/redis-sustained.audit"
-    SUSTAINED_IDS=(100012 100022 100032 100009)
+    SUSTAINED_IDS=(100012)
     ATTR_IDS=(100070 100071 100073 100074)
     ;;
   php)
@@ -123,9 +136,12 @@ case "$TARGET" in
     # sbobs/php-fpm.yaml (slot 1) and install it beside the redis bundle.
     BENIGN="$CORPUS_DIR/php-benign.audit"
     DRIFT="$CORPUS_DIR/php-drift.audit"
-    DRIFT_IDS=(100111 100121 100131 100163)
+    # line-by-line subset (issue #50): open 100121 / connect 100131 and the
+    # sustained 100122/100132/100109 children are proven by the API gate in
+    # the JOINED shape; this surface proves exec 100111 + memfd 100163.
+    DRIFT_IDS=(100111 100163)
     SUSTAINED="$CORPUS_DIR/php-sustained.audit"
-    SUSTAINED_IDS=(100112 100122 100132 100109)
+    SUSTAINED_IDS=(100112)
     ;;
   *)
     echo "ERROR: unknown target \"$TARGET\" (expected linux, windows, k8s or php)" >&2
