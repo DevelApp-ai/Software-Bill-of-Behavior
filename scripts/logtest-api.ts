@@ -75,17 +75,21 @@ export interface TargetSpec {
   sustainedIds: string[];
   /** dedicated sustained corpus (8 rounds per family); falls back to drift xN */
   sustainedCorpus: string | null;
-  /** informational rules allowed to alert on the benign corpus (k8s attribution) */
-  attributionInfoIds: string[];
+  /**
+   * rules allowed to alert on the benign corpus without failing the run:
+   * the k8s attribution info rules AND the event-level egress base
+   * (Base-only, issue #50) — the base alerts on every sbob-connect event,
+   * benign declared connects included
+   */
+  benignAllowedIds: string[];
   /**
    * auditd corpora: group records per audit serial into ONE multi-line log
    * event (the production agent shape — reassembly-lab, issue #50). The
    * wazuh-logtest API accepts multi-line `event` strings and the shipped
    * auditd decoder family co-decodes them (audit.key + audit.file.name in
-   * one event; the SOCKADDR record is decoded by the bundle's
-   * sbob-<workload>-saddr child decoder, which the joined replay exercises
-   * like any installed bundle decoder), which the KEY-scoped sbob base
-   * rules require.
+   * one event; the SOCKADDR record is NOT decoded in the joined event at
+   * all — egress is event-level Base-only, issue #50), which the
+   * KEY-scoped sbob base rules require.
    */
   joined: boolean;
 }
@@ -98,10 +102,13 @@ export const TARGETS: Record<string, TargetSpec> = {
     location: "sbob-lab",
     // 100001, NOT 100021: the sensitive-file overlay (level 12) outshadows
     // the opens drift parent (level 9) — the drift open IS /etc/shadow.
-    driftIds: ["100011", "100001", "100031", "100060", "100062"],
-    sustainedIds: ["100012", "100022", "100032", "100009"],
+    // 100030 is the event-level egress base (Base-only, issue #50): the
+    // joined event decodes no SOCKADDR-sourced srcip, so the connect leg
+    // of the corpus alerts the key-scoped base itself.
+    driftIds: ["100011", "100001", "100030", "100060", "100062"],
+    sustainedIds: ["100012", "100022", "100009"],
     sustainedCorpus: "test/corpus/redis-sustained.audit",
-    attributionInfoIds: [],
+    benignAllowedIds: ["100030"],
     joined: true,
   },
   windows: {
@@ -112,7 +119,7 @@ export const TARGETS: Record<string, TargetSpec> = {
     driftIds: ["100016", "100006", "100026", "100036", "100007"],
     sustainedIds: ["100017", "100027", "100037"],
     sustainedCorpus: null, // replay the drift corpus 8x — windows has no overlay shadowing
-    attributionInfoIds: [],
+    benignAllowedIds: [],
     joined: false,
   },
   k8s: {
@@ -120,11 +127,13 @@ export const TARGETS: Record<string, TargetSpec> = {
     drift: "test/corpus/redis-drift.k8s.audit",
     logFormat: "syslog",
     location: "sbob-lab",
-    driftIds: ["100011", "100001", "100031", "100060", "100062"],
-    sustainedIds: ["100012", "100022", "100032", "100009"],
+    driftIds: ["100011", "100001", "100030", "100060", "100062"],
+    sustainedIds: ["100012", "100022", "100009"],
     sustainedCorpus: "test/corpus/redis-sustained.audit",
-    // tier-1 cgroup attribution is INERT on 4.14.6 (informational only)
-    attributionInfoIds: ["100070", "100071", "100073", "100074"],
+    // tier-1 cgroup attribution is INERT on 4.14.6 (informational only);
+    // the event-level egress base (Base-only, issue #50) also fires on the
+    // benign corpus's declared connects
+    benignAllowedIds: ["100070", "100071", "100073", "100074", "100030"],
     joined: true,
   },
   // PHP2Shell scenario (CVE-2026-109618 / CVE-2026-109619) — php-fpm slot 1
@@ -133,10 +142,10 @@ export const TARGETS: Record<string, TargetSpec> = {
     drift: "test/corpus/php-drift.audit",
     logFormat: "syslog",
     location: "sbob-lab",
-    driftIds: ["100111", "100121", "100131", "100163"],
-    sustainedIds: ["100112", "100122", "100132", "100109"],
+    driftIds: ["100111", "100121", "100130", "100163"],
+    sustainedIds: ["100112", "100122", "100109"],
     sustainedCorpus: "test/corpus/php-sustained.audit",
-    attributionInfoIds: [],
+    benignAllowedIds: ["100130"],
     joined: true,
   },
 };
@@ -492,8 +501,8 @@ export async function main(): Promise<number> {
     return 2;
   }
 
-  // --- benign: zero alerts (attribution info rules exempt on k8s) ---
-  const allowedInfo = new Set(spec.attributionInfoIds);
+  // --- benign: zero drift alerts (benign-allowed info + egress base exempt) ---
+  const allowedInfo = new Set(spec.benignAllowedIds);
   console.log(`== [${cfg.target}] benign corpus: expecting NO drift alerts ==`);
   let benign: ReplayResult;
   try {
@@ -509,7 +518,7 @@ export async function main(): Promise<number> {
   }
   if (benignForbidden.length > 0) {
     fail(`benign corpus generated drift alerts (${[...new Set(benignForbidden)].join(", ")})`);
-    console.error("      check decoder chain (sbob.key/exe/path/saddr fields) and CDB list loading");
+    console.error("      check decoder chain (sbob.key/exe/path fields) and CDB list loading");
     return 1;
   }
   const infoSeen = [...new Set(benign.ruleIds)].filter((id) => allowedInfo.has(id));
@@ -529,7 +538,7 @@ export async function main(): Promise<number> {
   const rec = reconcile(spec.driftIds, drift.ruleIds);
   if (rec.missing.length > 0) {
     fail(`drift rules did not fire: ${rec.missing.join(", ")}`);
-    console.error("      check decoder chain (sbob.key/exe/path/saddr fields) and CDB list loading");
+    console.error("      check decoder chain (sbob.key/exe/path fields) and CDB list loading");
     console.error(`      fired during replay: ${rec.firedUnique.join(", ") || "(none)"}`);
     return 1;
   }
