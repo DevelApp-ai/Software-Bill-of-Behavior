@@ -50,7 +50,7 @@ import type { IR } from "../types.ts";
 import type { Decoder, XmlRule } from "./xml.ts";
 import { renderDecoder, renderRuleFile, xmlFileHeader } from "./xml.ts";
 import type { BundleFile } from "./linux.ts";
-import { auditFragmentLines, cdbListFiles, linuxSectionRules, listSrc, saddrDecoder } from "./linux.ts";
+import { auditFragmentLines, cdbListFiles, linuxSectionRules, listSrc } from "./linux.ts";
 import { envoyIngestionDoc, envoyListFiles, envoyRules } from "./envoy.ts";
 import { signatureRulesK8s, signatureRulesShared, signatureCoverageNotes } from "./signatures.ts";
 import {
@@ -134,18 +134,18 @@ export function generateK8sNodeBundle(ir: IR, alloc: IdAllocator): BundleFile[] 
   });
 
   // --------------------------------------------------------------------------
-  // 3. decoder file: config-check decoder + the saddr child decoder (no cgroup
-  //    decoders — the shipped auditd family preempts custom audit ROOT
-  //    decoders on 4.14.6 so the cgroup= sibling decoders would never run;
-  //    the saddr decoder is a CHILD of auditd, which runs after the shipped
-  //    root matches and is not preempted — the shipped family skips a
-  //    non-leading SOCKADDR record in the joined shape, reassembly-lab #50)
+  // 3. decoder file: config-check decoder only (no cgroup decoders — the
+  //    shipped auditd family preempts custom audit ROOT decoders on 4.14.6
+  //    so the cgroup= sibling decoders would never run; the CHILD-of-auditd
+  //    saddr decoder the #52 iteration shipped was proven inert in the
+  //    reassembly-lab census — the joined event decodes no srcip in any
+  //    shape — and is gone, Base-only issue #50)
   // --------------------------------------------------------------------------
   {
-    const decoders: Decoder[] = [configCheckDecoder(name), saddrDecoder(name)];
+    const decoders: Decoder[] = [configCheckDecoder(name)];
     const xml = [
       xmlFileHeader(
-        `sbob decoders for workload ${name} — k8s-node target (config-check + saddr child decoder; audit lines ride the SHIPPED auditd decoder family, cgroup attribution INERT on 4.14.6)`,
+        `sbob decoders for workload ${name} — k8s-node target (config-check only; audit lines ride the SHIPPED auditd decoder family, cgroup attribution INERT on 4.14.6)`,
         name,
         labNote(alloc),
       ),
@@ -309,7 +309,7 @@ export function generateK8sNodeBundle(ir: IR, alloc: IdAllocator): BundleFile[] 
               ...ir.coverageNotes,
               ...signatureCoverageNotes(ir),
               "k8s: attribution tiers per TDS 6.3 — 1 cgroup+podmap (auditd >= 3.0), 2 Mode A exe-scoped keys (default), 3 weak fallback (attribution=weak)",
-              "k8s: TIER-1 ATTRIBUTION IS INERT on wazuh-manager 4.14.6 — the shipped auditd decoder family preempts custom audit ROOT decoders, so the cgroup= sibling decoders never run and sbob.pod_uid is never stamped; rules (7,0)/(7,1) are kept in shape for forward-compat and documented INERT (issue #42). The bundle's sbob-<workload>-saddr decoder is a CHILD of auditd (not preempted): it extracts the SOCKADDR saddr= hex into the STATIC srcip in the joined per-serial shape the shipped family skips (reassembly-lab census, issue #50)",
+              "k8s: TIER-1 ATTRIBUTION IS INERT on wazuh-manager 4.14.6 — the shipped auditd decoder family preempts custom audit ROOT decoders, so the cgroup= sibling decoders never run and sbob.pod_uid is never stamped; rules (7,0)/(7,1) are kept in shape for forward-compat and documented INERT (issue #42). Egress is event-level detection only (Base-only, issue #50): the joined event decodes no SOCKADDR-sourced srcip in any shape (reassembly-lab census 2026-12-04), so the key-scoped egress base alerts on every sbob-connect event and no peer-address condition is emitted",
               "k8s: podmap (etc/lists/sbob/k8s/podmap) is node runtime data maintained by scripts/sbob-podmap-refresh.sh; declare it in the manager ossec.conf (<list> element) — not derived from the SBoB",
               "k8s: docker-listener lifecycle rule requires the shipped integration ruleset (parent rule 87900)",
               "k8s: DNS-name egress entries are not observable from node auditd telemetry — Windows agents detect them via Sysmon EID 22 (TDS 8)",
