@@ -61,14 +61,13 @@ test("php-fpm bundle has the documented file structure at slot 1", () => {
     "wazuh/agent-conf/sbob/php-fpm.xml",
     "wazuh/audit/sbob/php-fpm.rules",
     "wazuh/decoders/sbob/php-fpm.xml",
-    "wazuh/lists/sbob/php-fpm/egress_saddrs",
     "wazuh/lists/sbob/php-fpm/execs",
     "wazuh/lists/sbob/php-fpm/ingress_addrs",
     "wazuh/rules/sbob/100100_php-fpm_linux.xml",
   ]);
 });
 
-test("drift rules land on the slot-1 band: 100111/100121/100131 + sustained", () => {
+test("slot-1 band: exec/connect drift rules; egress base is event-level (Base-only, issue #50)", () => {
   const xml = byPath(phpBundle()).get("wazuh/rules/sbob/100100_php-fpm_linux.xml")!;
   // base chain
   assert.ok(xml.includes('<rule  id="100100" level="0">'));
@@ -78,11 +77,12 @@ test("drift rules land on the slot-1 band: 100111/100121/100131 + sustained", ()
   assert.ok(xml.includes('<rule  id="100112" level="13" frequency="8" timeframe="120">'), "sustained child as rule attributes");
   // open drift (webshell drop to /var/tmp)
   assert.ok(xml.includes('<rule  id="100121" level="9">'));
-  // connect drift (reverse shell / C2, CVE-2026-109619)
-  assert.ok(xml.includes('<rule  id="100131" level="9">'));
-  // egress drift: CDB on the STATIC srcip field keyed by the saddr hex
-  // spellings of 10.96.100.10:11211 (no port alternation on 4.14)
-  assert.ok(xml.includes('<list field="srcip" lookup="not_match_key">etc/lists/sbob/php-fpm/egress_saddrs</list>'));
+  // connect base: EVENT-LEVEL detection (Base-only, issue #50) — the reverse
+  // shell / C2 connect (CVE-2026-109619) alerts the key-scoped base because
+  // the joined event decodes no SOCKADDR-sourced srcip on 4.14.6
+  assert.ok(xml.includes('<rule  id="100130" level="3">'));
+  assert.ok(!xml.includes('<rule  id="100131"'), "egress srcip drift rule removed (Base-only)");
+  assert.ok(!xml.includes("egress_saddrs"), "no egress CDB list reference");
   // (0,9) overlay-sustained child (winner-context finding, issue #42)
   assert.ok(xml.includes('<rule  id="100109" level="13" frequency="8" timeframe="120">'));
   assert.ok(xml.includes("<if_matched_sid>100101</if_matched_sid>"), "sustained sensitive-file repetition chains off the overlay");
@@ -94,7 +94,7 @@ test("drift rules land on the slot-1 band: 100111/100121/100131 + sustained", ()
   // MITRE mapping
   assert.ok(xml.includes("T1059"));
   assert.ok(xml.includes("T1005"));
-  assert.ok(xml.includes("T1071"));
+  assert.ok(!xml.includes("T1071"), "T1071 left with the egress drift rule (Base-only)");
   assert.ok(xml.includes("T1620"), "memfd signature carries T1620");
 });
 
@@ -124,12 +124,12 @@ test("opens allowlist: exact + wildcard open patterns live in the rule regex (no
   assert.ok(!xml.includes("audit.directory.name"), "no reference to the quoted line-by-line PATH field");
 });
 
-test("egress/ingress CDB: internal memcache declared as saddr hex keys, nginx frontends inbound", () => {
+test("egress CDB is gone (Base-only, issue #50); nginx frontends inbound stay in the ingress list", () => {
   const m = byPath(phpBundle());
-  // egress keys are the saddr hex spellings of 10.96.100.10:11211 (both forms)
-  const egress = m.get("wazuh/lists/sbob/php-fpm/egress_saddrs")!;
-  assert.ok(egress.includes("02002BCB0A60640A"), "truncated 16-hex spelling (11211=0x2BCB, ip 0A60640A)");
-  assert.ok(egress.includes("02002BCB0A60640A0000000000000000"), "padded 32-hex spelling");
+  // Base-only (issue #50): the joined event decodes no SOCKADDR-sourced
+  // srcip, so no egress saddr list is emitted; declared peers are enforced
+  // by the NetworkPolicy plane instead
+  assert.ok(!m.has("wazuh/lists/sbob/php-fpm/egress_saddrs"), "egress saddr list removed (Base-only)");
   const ingress = m.get("wazuh/lists/sbob/php-fpm/ingress_addrs")!;
   assert.ok(ingress.includes("10.244.0.0/16:nginx-frontends"));
 });
@@ -169,7 +169,8 @@ test("drift corpus maps the two PHP2Shell CVEs to the mapped rule inputs", () =>
   assert.ok(drift.includes('a0="/bin/sh"'));
   // webshell drop to an undeclared path (-> 100121)
   assert.ok(drift.includes('name="/var/tmp/.php2shell.php"'));
-  // CVE-2026-109619: reverse shell to an undeclared C2 (-> 100131)
+  // CVE-2026-109619: reverse shell to an undeclared C2 (-> the event-level
+  // egress base 100130, Base-only issue #50)
   const c2 = /saddr=([0-9A-F]+)/.exec(drift)![1]!;
   const { ip, port } = decodeSaddr(c2);
   assert.equal(ip, "45.155.148.12");
@@ -274,10 +275,10 @@ test("seccomp: the memfd_create surface is on the blocklist (fileless variant)",
 test("active responses bind the slot-1 drift rules (process-kill on 100111)", () => {
   const conf = activeResponseConf(phpIR(), phpEnforceState(), makeAllocator("php-fpm", 1)).content;
   assert.ok(conf.includes("<rules_id>100111</rules_id>"), "exec drift rule id");
-  assert.ok(conf.includes("<rules_id>100131</rules_id>"), "egress drift rule id");
   assert.ok(conf.includes("<rules_id>100141</rules_id>"), "ingress drift rule id");
+  assert.ok(!conf.includes("<rules_id>100131</rules_id>"), "no egress AR (Base-only, issue #50 — egress enforcement is the NetworkPolicy plane)");
   assert.ok(conf.includes("<command>sbob-php-fpm-process-kill</command>"));
-  assert.ok((conf.match(/<disabled>no<\/disabled>/g) ?? []).length === 3, "all three ARs live when enforcing");
+  assert.ok((conf.match(/<disabled>no<\/disabled>/g) ?? []).length === 2, "both ARs live when enforcing");
 });
 
 test("enforce bundle: linux target ships apparmor + seccomp drop-in + telemetry", () => {

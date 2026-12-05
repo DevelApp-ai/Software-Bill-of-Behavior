@@ -328,20 +328,24 @@ test("active responses: disabled unless the section enforces", () => {
   const conf = (fixture: string) => activeResponseConf(ir, loadState(fixture), makeAllocator("redis", 0)).content;
   const auditConf = conf("redis-audit.state.yaml");
   assert.ok(auditConf.includes("<rules_id>100011</rules_id>"), "exec drift rule");
-  assert.ok(auditConf.includes("<rules_id>100031</rules_id>"), "egress drift rule");
   assert.ok(auditConf.includes("<rules_id>100041</rules_id>"), "ingress drift rule");
-  assert.equal((auditConf.match(/<disabled>yes<\/disabled>/g) ?? []).length, 3, "all disabled in audit");
+  // no egress AR (Base-only, issue #50): the egress drift rule it bound to is
+  // gone (the joined event decodes no SOCKADDR-sourced srcip), and the
+  // event-level egress base fires on declared connects too — egress
+  // enforcement is the NetworkPolicy plane (TDS 14.4)
+  assert.ok(!auditConf.includes("<rules_id>100031</rules_id>"), "egress AR removed with its drift rule (Base-only)");
+  assert.equal((auditConf.match(/<disabled>yes<\/disabled>/g) ?? []).length, 2, "both disabled in audit");
 
   const enforceConf = conf("redis-enforce.state.yaml");
-  assert.equal((enforceConf.match(/<disabled>no<\/disabled>/g) ?? []).length, 3, "all live when enforcing");
+  assert.equal((enforceConf.match(/<disabled>no<\/disabled>/g) ?? []).length, 2, "both live when enforcing");
   assert.ok(enforceConf.includes("<command>sbob-redis-process-kill</command>"));
   assert.ok(enforceConf.includes("<command>firewall-drop</command>"));
 
   const mixed = conf("redis-mixed.state.yaml");
   const blocks = mixed.split("<active-response>").slice(1);
-  assert.equal(blocks.length, 3);
+  assert.equal(blocks.length, 2);
   assert.ok(blocks[0].includes("execs: enforce") && blocks[0].includes("<disabled>no</disabled>"));
-  assert.ok(blocks[1].includes("egress: audit") && blocks[1].includes("<disabled>yes</disabled>"));
+  assert.ok(blocks[1].includes("ingress: audit") && blocks[1].includes("<disabled>yes</disabled>"));
 });
 
 test("telemetry rule: (11,1) -> 100111, fires on the enforce localfile", () => {

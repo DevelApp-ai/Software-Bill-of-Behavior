@@ -33,7 +33,6 @@ test("redis bundle has the documented file structure", () => {
     "wazuh/agent-conf/sbob/redis.xml",
     "wazuh/audit/sbob/redis.rules",
     "wazuh/decoders/sbob/redis.xml",
-    "wazuh/lists/sbob/redis/egress_saddrs",
     "wazuh/lists/sbob/redis/execs",
     "wazuh/lists/sbob/redis/ingress_addrs",
     "wazuh/rules/sbob/100000_redis_linux.xml",
@@ -117,14 +116,11 @@ test("CDB lists: exact entries only; wildcards live in rule regexes (issue #42 s
   // quoted CDB keys are fragile — exact opens are compiled into the rule
   // regexes and wildcard entries stay there too
   assert.ok(!m.has("wazuh/lists/sbob/redis/opens"), "opens list is gone (quote-wrapped field)");
-  // egress keys are the saddr hex spellings of the declared peers (both padded
-  // 32-hex and truncated 16-hex forms): wazuh 4.14 decodes SOCKADDR saddr=
-  // into the STATIC srcip field, and PCRE2 conditions on static fields are
-  // rejected by analysisd while list lookups are allowed
-  const egress = m.get("wazuh/lists/sbob/redis/egress_saddrs")!;
-  assert.ok(egress.includes("020000350A60000A:".split(":")[0]), "10.96.0.10:53 padded-16 hex key");
-  assert.ok(egress.includes("020001BBA200D9AB"), "162.0.217.171:443 truncated hex key");
-  assert.ok(egress.includes("020001BBA200D9AB0000000000000000"), "padded 32-hex spelling");
+  // NO egress saddr list (Base-only, issue #50): the joined production event
+  // decodes no SOCKADDR-sourced srcip in any shape (reassembly-lab census
+  // 2026-12-04), so the egress base is event-level detection and no
+  // peer-address CDB is emitted
+  assert.ok(!m.has("wazuh/lists/sbob/redis/egress_saddrs"), "egress saddr list is gone (Base-only, issue #50)");
   const ingress = m.get("wazuh/lists/sbob/redis/ingress_addrs")!;
   assert.ok(ingress.includes("10.244.0.0/16:app-clients"));
 });
@@ -153,25 +149,22 @@ test("rule XML: base/drift/sustained chain with correct ids and lookups (wazuh 4
   assert.ok(xml.includes('<rule  id="100021"'));
   assert.ok(xml.includes('<field name="audit.file.name" type="pcre2">^(?!(?:/etc/resolv\\.conf$|/data/[^/]+(?:/[^/]+)*$)).+$</field>'), "anchored negated allow-alternation on audit.file.name present");
   assert.ok(!xml.includes("lists/sbob/redis/opens"), "no opens CDB reference");
-  // egress base is KEY-scoped like the exec base (issue #50 option 1): joined
-  // events decode audit.type=SYSCALL, so the route-based base is gone; the
-  // SOCKADDR record is NOT decoded by the shipped family in the joined shape
-  // (reassembly-lab census) — the bundle's sbob-redis-saddr CHILD decoder
-  // extracts the saddr hex into the static srcip — and key-scoping removes
-  // the cross-bundle shadowing class
-  assert.ok(xml.includes('<rule  id="100030"'));
+  // egress base is KEY-scoped like the exec base (issue #50 option 1) and is
+  // EVENT-LEVEL detection (Base-only): the joined event decodes
+  // audit.type=SYSCALL and NO SOCKADDR-sourced srcip (reassembly-lab census
+  // 2026-12-04), so the base alerts on every sbob-connect event and the
+  // srcip CDB drift chain (3,1)/(3,2) is gone — it could never fire
+  assert.ok(xml.includes('<rule  id="100030" level="3">'));
   assert.ok(xml.includes('<field name="audit.key" type="pcre2">^sbob-connect(?:-redis)?$</field>'), "egress base scoped on the sbob-connect audit key");
-  // egress drift: CDB on the STATIC srcip field (list lookups on static fields
-  // are allowed; PCRE2 on static fields is not) keyed by saddr hex spellings
-  assert.ok(xml.includes('<rule  id="100031"'));
-  assert.ok(xml.includes('<list field="srcip" lookup="not_match_key">etc/lists/sbob/redis/egress_saddrs</list>'));
+  assert.ok(!xml.includes('<rule  id="100031"'), "egress srcip drift rule removed (Base-only)");
+  assert.ok(!xml.includes("egress_saddrs"), "no egress CDB list reference");
   // sustained escalation children: frequency/timeframe are RULE ATTRIBUTES on
   // 4.14, children chain via if_matched_sid + same_field/same_srcip
   assert.ok(xml.includes('<rule  id="100012" level="13" frequency="8" timeframe="120">'), "frequency/timeframe as rule attributes");
   assert.ok(xml.includes("<if_matched_sid>100011</if_matched_sid>"));
   assert.ok(xml.includes("<same_field>audit.exe</same_field>"));
-  assert.ok(xml.includes('<rule  id="100032" level="13" frequency="8" timeframe="120">'));
-  assert.ok(xml.includes("<same_srcip />"));
+  assert.ok(!xml.includes('<rule  id="100032"'), "egress sustained child removed with its parent (Base-only)");
+  assert.ok(!xml.includes("<same_srcip />"), "no srcip correlation left (Base-only)");
   assert.ok(!xml.includes("<frequency>"), "no legacy frequency element spelling");
   // (0,9) overlay-sustained child (winner-context finding, issue #42): the
   // level-12 sensitive-file overlay steals the winner slot from the level-9
@@ -181,7 +174,7 @@ test("rule XML: base/drift/sustained chain with correct ids and lookups (wazuh 4
   // MITRE mapping
   assert.ok(xml.includes("T1059"));
   assert.ok(xml.includes("T1005"));
-  assert.ok(xml.includes("T1071"));
+  assert.ok(!xml.includes("T1071"), "T1071 left with the egress drift rule (Base-only)");
   // ingress is informational only on Linux (accept() attribution gap)
   assert.ok(xml.includes('<rule  id="100043"'));
   assert.ok(xml.includes("sbob-info"));
@@ -194,23 +187,22 @@ test("rule XML: base/drift/sustained chain with correct ids and lookups (wazuh 4
   assert.ok(xml.includes('<group name="sbob,redis">'));
 });
 
-test("decoder XML: config-check + saddr child; audit lines ride the shipped auditd family", () => {
+test("decoder XML: config-check only; audit lines ride the shipped auditd family", () => {
   const dec = byPath(redisBundle()).get("wazuh/decoders/sbob/redis.xml")!;
   // issue #42: on wazuh 4.14.6 the SHIPPED auditd decoder family preempts any
   // custom audit decoder ROOT, so the bundle emits no root decoders and the
-  // rules ride audit.* fields from the shipped family. issue #50: the shipped
-  // family skips a non-leading SOCKADDR record in the joined per-serial
-  // shape, so the bundle ALSO ships a CHILD-of-auditd decoder extracting the
-  // saddr= hex into the STATIC srcip (a child is not preempted).
+  // rules ride audit.* fields from the shipped family. issue #50 Base-only:
+  // the CHILD-of-auditd saddr decoder the #52 iteration shipped was proven
+  // inert in the reassembly-lab census (the joined event decodes no srcip
+  // in any shape) and is gone.
   assert.ok(dec.includes("<decoder"), "has decoders");
   assert.ok(dec.includes("sbob-redis-config-check"), "config-check decoder present");
   assert.ok(dec.includes("sbob-audit-digest"), "command-wodle prematch present");
   assert.ok(dec.includes("sbob.audit_digest"), "digest field order");
-  const saddr = "<decoder name=\"sbob-redis-saddr\">";
-  assert.ok(dec.includes(saddr), "saddr child decoder present");
-  assert.ok(dec.includes("<parent>auditd</parent>"), "saddr decoder is a CHILD of the shipped auditd root");
-  assert.ok(dec.includes("saddr=([0-9A-Fa-f]+)"), "saddr hex regex");
-  assert.ok(dec.includes("<order>srcip</order>"), "saddr decodes into the STATIC srcip (CDB list domain)");
+  assert.ok(!dec.includes("sbob-redis-saddr"), "saddr child decoder removed (Base-only, issue #50)");
+  assert.ok(!dec.includes("<parent>auditd</parent>"), "no child-of-auditd decoders");
+  assert.ok(!dec.includes("saddr=([0-9A-Fa-f]+)"), "no saddr hex decode");
+  assert.ok(!dec.includes("<order>srcip</order>"), "no srcip order");
   assert.ok(!dec.includes("sbob.key"), "no preemptable custom audit root decoders");
   assert.ok(!/order>sbob\.(exe|path)/.test(dec), "no SYSCALL/PATH shadow decoders");
   assert.ok(dec.includes("LAB VALIDATION PENDING"));
