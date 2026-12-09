@@ -50,10 +50,73 @@ export function parsePathPattern(pattern: string, context: string): PathSeg[] {
   return segs;
 }
 
+// ---------------------------------------------------------------------------
+// Windows path patterns (TDS 5.2 amendment, issue #54)
+//
+// Sysmon reports Image/targetFilename in Windows form (C:\... drive-letter),
+// so a Windows workload must declare Windows-form paths — the windows codegen
+// compiles them as declared (src/codegen/windows.ts). POSIX-form entries can
+// never match those fields. The same PathSeg AST is reused; the separator is
+// the backslash and the drive letter is the first literal segment.
+// ---------------------------------------------------------------------------
+
+/** Windows-form path pattern: drive-letter rooted (C:\… or C:/…). */
+export function isWindowsPathPattern(pattern: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(pattern);
+}
+
+/**
+ * Parse a Windows drive-letter path pattern (e.g. C:\inetpub\wwwroot\*) into
+ * the same PathSeg AST as POSIX patterns; compile with sep "\\" via
+ * compilePathSegs. UNC (\\server\share) and \\Device\\HarddiskVolume... forms
+ * are rejected for now (documented gap — drive-letter is what Sysmon reports
+ * for Image/targetFilename on local volumes).
+ */
+export function parseWindowsPathPattern(pattern: string, context: string): PathSeg[] {
+  const m = /^([A-Za-z]:)[\\/](.+)$/.exec(pattern);
+  if (!m) {
+    throw new SbobError(
+      "ERR_SCHEMA_INVALID",
+      `${context}: Windows path pattern must be drive-letter rooted ("C:\\..."): "${pattern}"`,
+    );
+  }
+  const rest = m[2].replace(/\//g, "\\"); // accept mixed separators, normalize to backslash
+  if (rest.includes("\\\\")) {
+    throw new SbobError("ERR_SCHEMA_INVALID", `${context}: empty path segment in "${pattern}"`);
+  }
+  if (rest.endsWith("\\")) {
+    throw new SbobError(
+      "ERR_SCHEMA_INVALID",
+      `${context}: trailing backslash without wildcard is ambiguous; use "${ONE_SEGMENT}" or "*" as the last segment: "${pattern}"`,
+    );
+  }
+  const parts = rest.split("\\");
+  const segs: PathSeg[] = [{ kind: "literal", text: m[1] }];
+  for (let i = 0; i < parts.length; i++) {
+    const text = parts[i];
+    const isLast = i === parts.length - 1;
+    if (text === ONE_SEGMENT) segs.push({ kind: "one" });
+    else if (text === "*") segs.push({ kind: isLast ? "starTail" : "starMid" });
+    else if (text.includes(ONE_SEGMENT)) {
+      // same whole-segment rule as POSIX (spec 4.5)
+      throw new SbobError(
+        "ERR_SCHEMA_INVALID",
+        `${context}: segment "${text}" contains ${ONE_SEGMENT} but is not exactly one ${ONE_SEGMENT} token (mid-segment use is rejected)`,
+      );
+    } else {
+      segs.push({ kind: "literal", text });
+    }
+  }
+  return segs;
+}
+
 /** Compile parsed segments to an unanchored full-match PCRE2 fragment. */
-export function compilePathSegs(segs: PathSeg[]): string {
-  // patterns are absolute (parsePathPattern enforces the leading "/")
-  let re = "/";
+export function compilePathSegs(segs: PathSeg[], sep = "/"): string {
+  // POSIX patterns are absolute (parsePathPattern enforces the leading "/");
+  // Windows drive-letter patterns carry the drive as the first literal segment.
+  const esc = escapeRegExp(sep);
+  const anySeg = sep === "/" ? "[^/]+" : "[^\\\\]+";
+  let re = sep === "/" ? "/" : "";
   const n = segs.length;
   for (let i = 0; i < n; i++) {
     const seg = segs[i];
@@ -63,19 +126,19 @@ export function compilePathSegs(segs: PathSeg[]): string {
         re += escapeRegExp(seg.text);
         break;
       case "one":
-        re += "[^/]+";
+        re += anySeg;
         break;
       case "starMid":
-        // zero or more whole segments, each consumed with its trailing slash
-        re += "(?:[^/]+/)*";
+        // zero or more whole segments, each consumed with its trailing separator
+        re += `(?:${anySeg}${esc})*`;
         break;
       case "starTail":
         // one or more remaining segments — never zero
-        re += "[^/]+(?:/[^/]+)*";
+        re += `${anySeg}(?:${esc}${anySeg})*`;
         break;
     }
-    if (!isLast && seg.kind !== "starMid") re += "/";
-    // starMid already accounts for the slash between it and the next segment
+    if (!isLast && seg.kind !== "starMid") re += esc;
+    // starMid already accounts for the separator between it and the next segment
   }
   return re;
 }

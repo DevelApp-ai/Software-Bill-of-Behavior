@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   compileArgsPattern, compileDnsPattern, compilePathSegs,
-  expandIPv6, parseIpEntry, parsePathPattern,
+  expandIPv6, isWindowsPathPattern, parseIpEntry, parsePathPattern, parseWindowsPathPattern,
 } from "../src/wildcards.ts";
 import { negatedAlternation, positiveAlternation } from "../src/regexp.ts";
 
@@ -170,4 +170,59 @@ test("positive alternation is the inverse condition", () => {
   const pos = new RegExp(positiveAlternation(allowed)!);
   assert.ok(pos.test("/data/x"));
   assert.ok(!pos.test("/etc/x"));
+});
+
+// ---------------------------------------------------------------------------
+// Windows path patterns — TDS 5.2 amendment (issue #54)
+// ---------------------------------------------------------------------------
+
+test("isWindowsPathPattern: drive-letter forms only", () => {
+  assert.ok(isWindowsPathPattern("C:\\Windows\\System32"));
+  assert.ok(isWindowsPathPattern("c:/Windows/System32"));
+  assert.ok(!isWindowsPathPattern("/usr/bin/redis-server"));
+  assert.ok(!isWindowsPathPattern("\\\\server\\share"));
+  assert.ok(!isWindowsPathPattern("\\Device\\HarddiskVolume3\\x"));
+});
+
+test("windows exact path: matches the Sysmon-form value byte-exactly, nothing else", () => {
+  const re = full(compilePathSegs(parseWindowsPathPattern("C:\\Windows\\System32\\inetsrv\\w3wp.exe", "t"), "\\"));
+  assert.ok(re.test("C:\\Windows\\System32\\inetsrv\\w3wp.exe"));
+  assert.ok(!re.test("C:\\Windows\\System32\\cmd.exe"));
+  assert.ok(!re.test("D:\\Windows\\System32\\inetsrv\\w3wp.exe"));
+  assert.ok(!re.test("C:\\Windows\\System32\\inetsrv\\w3wp.exe.bak"));
+  // forward-slash spelling of the same declaration normalizes to backslash sep
+  const re2 = full(compilePathSegs(parseWindowsPathPattern("C:/Windows/System32/inetsrv/w3wp.exe", "t"), "\\"));
+  assert.ok(re2.test("C:\\Windows\\System32\\inetsrv\\w3wp.exe"));
+});
+
+test("windows wildcards: wwwroot starTail, mid star, ONE segment (⋯)", () => {
+  const root = full(compilePathSegs(parseWindowsPathPattern("C:\\inetpub\\wwwroot\\*", "t"), "\\"));
+  assert.ok(root.test("C:\\inetpub\\wwwroot\\lab.aspx"));
+  assert.ok(root.test("C:\\inetpub\\wwwroot\\shell.aspx")); // TDS 8.2: write leg expected-silent
+  assert.ok(root.test("C:\\inetpub\\wwwroot\\a\\b\\c.aspx"));
+  assert.ok(!root.test("C:\\inetpub\\wwwroot"));
+  assert.ok(!root.test("C:\\inetpub\\other\\x.aspx"));
+
+  const mid = full(compilePathSegs(parseWindowsPathPattern("C:\\Windows\\Microsoft.NET\\Framework64\\*\\Temporary ASP.NET Files\\*", "t"), "\\"));
+  assert.ok(mid.test("C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\Temporary ASP.NET Files\\root\\App_Web_x.dll"));
+  assert.ok(!mid.test("C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\Config\\machine.config"));
+
+  const one = full(compilePathSegs(parseWindowsPathPattern("C:\\inetpub\\⋯\\page.aspx", "t"), "\\"));
+  assert.ok(one.test("C:\\inetpub\\wwwroot\\page.aspx"));
+  assert.ok(!one.test("C:\\inetpub\\a\\b\\page.aspx"));
+});
+
+test("windows path rejections: empty segment, trailing backslash, mid-segment ⋯, non-drive root", () => {
+  assert.throws(() => parseWindowsPathPattern("C:\\a\\\\b", "t"), /empty path segment/);
+  assert.throws(() => parseWindowsPathPattern("C:\\a\\", "t"), /trailing backslash/);
+  assert.throws(() => parseWindowsPathPattern("C:\\a\\x⋯y\\b", "t"), /not exactly one/);
+  assert.throws(() => parseWindowsPathPattern("\\\\server\\share\\*", "t"), /drive-letter rooted/);
+  assert.throws(() => parseWindowsPathPattern("relative\\path", "t"), /drive-letter rooted/);
+});
+
+test("POSIX compilePathSegs output is byte-identical with and without the default sep arg", () => {
+  for (const p of ["/etc/*", "/a/*/b", "/etc/⋯", "/opt/⋯/vendor/app/node/*", "/usr/bin/redis-server"]) {
+    const segs = parsePathPattern(p, "t");
+    assert.equal(compilePathSegs(segs, "/"), compilePathSegs(segs));
+  }
 });

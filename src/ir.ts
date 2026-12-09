@@ -4,9 +4,25 @@
  * MDE, Falco) consumes this IR, never the raw SBoB.
  */
 import { SBOB_SPEC_VERSION, type IR, type PathSeg } from "./types.ts";
-import { compileArgsPattern, compileDnsPattern, compilePathSegs, parseIpEntry, parsePathPattern } from "./wildcards.ts";
+import { compileArgsPattern, compileDnsPattern, compilePathSegs, isWindowsPathPattern, parseIpEntry, parsePathPattern, parseWindowsPathPattern } from "./wildcards.ts";
 import type { SbobDocumentLike } from "./schema.ts";
 import type { YamlValue } from "./yaml.ts";
+
+/**
+ * Compile an execs[]/opens[] path entry (TDS 5.2, issue #54 amendment):
+ * Windows drive-letter paths (C:\...) parse with the Windows segment rules
+ * and compile with the backslash separator so the PCRE2 fragment matches what
+ * Sysmon reports; POSIX paths keep the exact legacy behavior (byte-identical
+ * fragments — the redis/php goldens depend on it).
+ */
+function compileEntryPath(path: string, context: string): { pathSegs: PathSeg[]; pathRegex: string; windowsForm: boolean } {
+  if (isWindowsPathPattern(path)) {
+    const pathSegs = parseWindowsPathPattern(path, context);
+    return { pathSegs, pathRegex: compilePathSegs(pathSegs, "\\"), windowsForm: true };
+  }
+  const pathSegs = parsePathPattern(path, context);
+  return { pathSegs, pathRegex: compilePathSegs(pathSegs), windowsForm: false };
+}
 
 export function buildIR(doc: SbobDocumentLike, rawYaml?: YamlValue): IR {
   const name = doc.metadata.name;
@@ -35,11 +51,13 @@ export function buildIR(doc: SbobDocumentLike, rawYaml?: YamlValue): IR {
 
   if (spec.execs !== undefined) {
     const entries = spec.execs.map((e) => {
-      const pathSegs: PathSeg[] = parsePathPattern(e.path, `execs[].path (${e.path})`);
-      const pathRegex = compilePathSegs(pathSegs);
+      const compiled = compileEntryPath(e.path, `execs[].path (${e.path})`);
+      if (compiled.windowsForm) {
+        coverageNotes.push(`execs: Windows-form path ${e.path} — matches Sysmon fields on the windows target only; it can never match POSIX audit paths on linux targets`);
+      }
       const argsRegex = e.args === undefined ? null : compileArgsPattern(e.args, `execs[].args (${e.path})`);
-      const isExact = pathSegs.every((s) => s.kind === "literal");
-      return { pathSegs, pathRegex, argsRegex, isExact, source: e };
+      const isExact = compiled.pathSegs.every((s) => s.kind === "literal");
+      return { pathSegs: compiled.pathSegs, pathRegex: compiled.pathRegex, argsRegex, isExact, source: e };
     });
     ir.sections.execs = {
       entries,
@@ -52,10 +70,12 @@ export function buildIR(doc: SbobDocumentLike, rawYaml?: YamlValue): IR {
 
   if (spec.opens !== undefined) {
     const entries = spec.opens.map((e) => {
-      const pathSegs = parsePathPattern(e.path, `opens[].path (${e.path})`);
-      const pathRegex = compilePathSegs(pathSegs);
-      const isExact = pathSegs.every((s) => s.kind === "literal");
-      return { pathSegs, pathRegex, flagMask: flagMask(e.flags), isExact, source: e as any };
+      const compiled = compileEntryPath(e.path, `opens[].path (${e.path})`);
+      if (compiled.windowsForm) {
+        coverageNotes.push(`opens: Windows-form path ${e.path} — matches Sysmon fields on the windows target only; it can never match POSIX audit paths on linux targets`);
+      }
+      const isExact = compiled.pathSegs.every((s) => s.kind === "literal");
+      return { pathSegs: compiled.pathSegs, pathRegex: compiled.pathRegex, flagMask: flagMask(e.flags), isExact, source: e as any };
     });
     ir.sections.opens = {
       entries,
