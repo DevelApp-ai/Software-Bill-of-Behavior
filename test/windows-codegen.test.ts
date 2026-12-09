@@ -213,3 +213,74 @@ test("commandLineRegex: ⋯ is exactly one token, ⋯⋯ is zero or more, quotin
   assert.equal(lit.test("/bin/a -o x.conf"), false);
   assert.equal(lit.test('/bin/a -o "*.conf"'), true);
 });
+
+// ---------------------------------------------------------------------------
+// Windows-form (drive-letter) workloads — issue #54: the path compiler must
+// accept C:\... declarations and the drift regexes must match Sysmon values.
+// ---------------------------------------------------------------------------
+
+const IIS_W3WP_YAML = `
+apiVersion: sbob.k8sstormcenter.io/v1
+kind: SoftwareBillOfBehavior
+metadata:
+  name: iis-w3wp
+  namespace: web-tier
+spec:
+  imageID: mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2025
+  execs:
+  - path: "C:\\\\Windows\\\\System32\\\\inetsrv\\\\w3wp.exe"
+    args: ["C:\\\\Windows\\\\System32\\\\inetsrv\\\\w3wp.exe", "-ap", "⋯"]
+  opens:
+  - flags: [O_RDONLY]
+    path: "C:\\\\inetpub\\\\wwwroot\\\\*"
+  - flags: [O_RDONLY, O_WRONLY, O_CREAT]
+    path: "C:\\\\Windows\\\\Microsoft.NET\\\\Framework64\\\\*"
+  egress:
+  - identifier: internal-app-backend
+    type: internal
+    ipAddresses: [10.96.100.50/32]
+    ports: [{name: TCP-8080, protocol: TCP, port: 8080}]
+  ingress:
+  - identifier: internet
+    ipAddresses: [0.0.0.0/0]
+    ports: [{name: TCP-80, protocol: TCP, port: 80}]
+`;
+
+function iisWindowsBundle() {
+  const parsed = parseYaml(IIS_W3WP_YAML);
+  const ir = buildIR(validateSbob(parsed), parsed);
+  return { ir, files: generateWindowsBundle(ir, makeAllocator("iis-w3wp", 6)) };
+}
+
+test("issue #54: a drive-letter workload builds IR and transpiles to a windows bundle", () => {
+  const { ir, files } = iisWindowsBundle();
+  assert.equal(ir.sections.execs!.entries[0].pathRegex, "C:\\\\Windows\\\\System32\\\\inetsrv\\\\w3wp\\.exe");
+  assert.ok(ir.coverageNotes.some((n) => n.includes("Windows-form path")));
+  const xml = byPath(files).get("wazuh/rules/sbob/100600_iis-w3wp_windows.xml")!;
+  assert.ok(xml.includes('id="100616"'), "exec image drift rule present in the 1006xx band");
+});
+
+test("issue #54: exec image drift regex matches Sysmon-form values (JS RegExp == PCRE2 for these constructs)", () => {
+  const { files } = iisWindowsBundle();
+  const xml = byPath(files).get("wazuh/rules/sbob/100600_iis-w3wp_windows.xml")!;
+  const neg = new RegExp(fieldRegex(xml, 100616, "win.eventdata.image"));
+  assert.ok(neg.test("C:\\Windows\\System32\\cmd.exe"), "cmd.exe child of w3wp drifts");
+  assert.ok(neg.test("C:\\Windows\\SysWOW64\\WindowsPowerShell\\v1.0\\powershell.exe"));
+  assert.ok(!neg.test("C:\\Windows\\System32\\inetsrv\\w3wp.exe"), "declared w3wp is allowed");
+  // args drift: benign app-pool args silent, undeclared args fire
+  const args = new RegExp(fieldRegex(xml, 100606, "win.eventdata.commandLine"));
+  assert.ok(!args.test('C:\\Windows\\System32\\inetsrv\\w3wp.exe -ap "DefaultAppPool"'));
+  assert.ok(!args.test("C:\\Windows\\System32\\inetsrv\\w3wp.exe -ap x"));
+  assert.ok(args.test("C:\\Windows\\System32\\inetsrv\\w3wp.exe -other"));
+});
+
+test("issue #54: opens drift regex — declared roots silent (incl. wwwroot write, TDS 8.2), Temp staging drifts", () => {
+  const { files } = iisWindowsBundle();
+  const xml = byPath(files).get("wazuh/rules/sbob/100600_iis-w3wp_windows.xml")!;
+  const neg = new RegExp(fieldRegex(xml, 100626, "win.eventdata.targetFilename"));
+  assert.ok(!neg.test("C:\\inetpub\\wwwroot\\lab.aspx"));
+  assert.ok(!neg.test("C:\\inetpub\\wwwroot\\shell.aspx"), "webshell write under declared wwwroot is expected-silent on Windows (TDS 8.2)");
+  assert.ok(!neg.test("C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\Config\\machine.config"));
+  assert.ok(!neg.test("C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\Temporary ASP.NET Files\\root\\App_Web_x.dll"));
+  assert.ok(neg.test("C:\\Windows\\Temp\\pwned.txt"));
+});
